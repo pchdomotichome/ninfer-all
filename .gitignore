@@ -91,3 +91,15 @@ repro/
 third_party/webui/
 # FFmpeg and dav1d release archives fetched by scripts/fetch-media-sources.sh.
 third_party/media-sources/
+
+# Build trees. `build` is a symlink to one of these on the dev hosts, and a
+# pattern with a trailing slash does not match a symlink.
+build
+
+# Local panel and harness tools that are not repository code.
+.playwright-mcp/
+.serena/
+
+# Panel runtime state: learned references and alerts. The process writes it;
+# versioning it would version the machine, not the code.
+tools/panel/panel-state.json
