@@ -481,7 +481,8 @@ drafts with the tokens committed per verify round in brackets.
 |---|---:|---|---|---|
 | RTX PRO 6000 Blackwell Workstation Edition | 96 GB | `120a` | 600 W | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements) |
 | RTX 5090 | 32 GB | `120a` | 575 W; 450 W for IQ3_S; 600 W boards for Flash-Next | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF](gguf.md#measurements) |
-| RTX 4090 | 24 GB | `89` | 450 W | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF](gguf.md#measurements) |
+| RTX 5070 Ti | 16 GB | `120a` | 300 W | [field report](performance/field-reports.md#rtx-5070-ti-windows-11) |
+| RTX 4090 | 24 GB | `89` | 450 W | [reference](performance/reference-2026-09.md), [Flash-Next](qwen3-8-flash-next.md#measurements), [GGUF](gguf.md#measurements), [field reports](performance/field-reports.md) |
 | L40S | 48 GB | | | [Flash-Next](qwen3-8-flash-next.md#measurements) |
 | RTX 3090 Ti, two | 24 GB each | `86` | | [Flash-Next](qwen3-8-flash-next.md#measurements) |
 | RTX 3090 | 24 GB | `86` | 300 to 420 W by campaign | every page |
@@ -512,7 +513,9 @@ a drafter / with MTP 3 / with DFlash2 5:
 | Qwen3.8-27B IQ3_S | `rk4v4` | | | | | 241,664 / 176,128 / 32,768 | 8,192 / does not fit | | |
 | Gemma 4 26B-A4B Q4_0 | `bf16` | | | | | 61,440 / 28,672 (MTP 2) | | | |
 
-Gemma 4's windows at eight sequences on an RTX 3090 are in [its section](#gemma-4-26b-a4b).
+Gemma 4's windows at eight sequences on an RTX 3090 are in [its section](#gemma-4-26b-a4b). An RTX
+5070 Ti that also drives a desktop started IQ3_S with `rk4v4-e8` at 122,880 tokens without a
+drafter and 98,304 with MTP 3 ([field report](performance/field-reports.md#rtx-5070-ti-windows-11)).
 
 Filled to that window without a drafter (one request: a document with three codes at 33, 66 and
 90%, asked back in order):
@@ -1009,6 +1012,10 @@ On the V100, decode after 1,024 and 8,192 tokens is 45.4 and 44.9 tok/s without 
 and 64.3 with MTP 3 (64.2 after 32,768) and 53.4 and 53.1 with DFlash2 5; prompt time is 1.18 s at
 1,024 tokens and 8.3 s at 8,192.
 
+Users' measurements are in the [field reports](performance/field-reports.md): an RTX 5070 Ti
+from 1.2K to 104K prompt tokens against llama.cpp, and RTX 4090s serving long Qwen Code and agent
+sessions with DFlash2 and MTP.
+
 ### Engine and CLI rates
 
 Prompt and decode in tok/s:
@@ -1047,6 +1054,40 @@ large for 16 GB. On the TITAN RTX (engine, `rk8v4`) it prompts at 810 tok/s (512
 - **NVFP4 on an RTX 5090**: the
   [NVFP4 artifact](https://huggingface.co/WaveCut/Qwen3.6-35B-A3B-NVFP4-NInfer-v3) starts in 17 s
   and leaves 7.4 GiB of the card free.
+
+### Host experts on one RTX 4090
+
+`ninfer-serve` with the official `groupwise-int` artifact, `--expert-residency host`, a
+131,072-token context, three MTP drafts and the automatic expert cache, on one RTX 4090 (PCIe 4.0
+x16, a container with a 30-CPU quota, pinned to the GPU's NUMA node), 2026-10-20; 256 greedy
+tokens after a 42-token code prompt and a 43-token prose prompt (twice each) and after a
+31,865-token document (once). `c04ea310` lends neither the layer banks nor free KV pages to the
+expert cache and copies every miss; the current build does both and, by default, has the CPU compute
+a share of each narrow call's misses ([routed expert
+residency](maintainer/qwen3_5-model.md#routed-expert-residency)). Decode in tok/s; after the
+document and its prefill: `c04ea310` / current / current with `--expert-dma-share 1` (no CPU share):
+
+| `--kv-dtype` | Decode, short prompts: `c04ea310` | current | no CPU share | Decode after the document | Prefill of the document |
+|---|---|---|---|---|---|
+| `bf16` | 183-189 | 211-245 | 200-230 | 162 / 186 / 178 | 7,700 / 8,405 / 8,386 |
+| `int8` | 195-210 | 213-254 | 200-233 | 168 / 203 / 191 | 7,621 / 7,999 / 7,942 |
+| `fp8` | 189-215 | 205-249 | 198-227 | 176 / 181 / 174 | 6,012 / 6,326 / 6,303 |
+| `k8v4` | 198-210 | 219-241 | 206-220 | 165 / 188 / 180 | 5,551 / 5,731 / 5,713 |
+| `nvfp4` | 191-210 | 221-242 | 212-227 | 174 / 191 / 184 | 5,306 / 5,425 / 5,405 |
+| `rk8v4` | 202-216 | 220-238 | 215-226 | 182 / 197 / 190 | 7,747 / 8,098 / 8,091 |
+| `rk4v4` | 201-218 | 219-246 | 209-232 | 172 / 192 / 181 | 7,755 / 8,100 / 7,835 |
+| `rk4v4-e8` | 191-223 | 212-225 | 197-217 | 180 / 179 / 173 | 7,741 / 7,934 / 7,945 |
+| `rk2v4-e8` | 180-227 | 203-241 | 195-228 | 180 / 184 / 177 | 7,714 / 7,858 / 7,945 |
+
+Over all 45 decode measurements the current build decoded 0.997-1.329 times as fast as
+`c04ea310` (geometric mean 1.109) and 0.960-1.260 times without the CPU share (1.063); the slowest
+pairs were after the document with `rk4v4-e8` (0.997, and 0.960 without the CPU share). The lent
+banks and pages raised the cache from 4,156-4,756 to 5,415-5,539 expert slots and cut the expert
+bytes copied over the run from 169-197 GB to 122-125 GB (146-151 GB without the CPU share). The
+CPU share changes no output: with and without it, all 45 answers were equal with equal log
+probabilities. Every answer differs from `c04ea310`'s, whose GPU computed SiLU with CUDA's
+`expf` (an approximate hardware exponential); the current kernels compute it from correctly rounded
+operations, as the CPU does. Startup took 1.2-1.7 s longer and device memory was unchanged (22,860 MiB).
 
 ## Qwen3.8-Flash-Next
 
@@ -1114,6 +1155,43 @@ decode tok/s with the expert-cache hits:
 
 The RTX 3060 and 3060 Ti hold 4.9 to 5.3 GiB and 0.9 to 1.3 GiB of expert cache; their
 host-memory rows peak at 32.7 GiB of RAM, their disk rows at 1.2 to 1.3 GiB.
+
+### Long contexts with host experts on one RTX 4090
+
+The IQ3_S release through `ninfer-serve` with host experts and its defaults (three MTP drafts, the
+CPU share, the streamed sparse-attention KV), against commit `5ed86dff9` with three drafts and the
+CPU share; 256 greedy tokens after short prompts and after a long document
+([details](qwen3-8-flash-next.md#host-experts-and-long-contexts-on-one-rtx-4090)):
+
+| Context | Build | Expert cache | Decode, short prompts | Decode after the document | Prefill |
+|---:|---|---:|---|---|---:|
+| 65,536 | `5ed86dff9` | 14,080 MiB | 66.5-77.1 | 66.5-75.0 (31,865 tokens) | 2,576-2,714 |
+| 65,536 | defaults | 16,059 MiB | 72.6-82.5 | 66.0-79.0 (31,865 tokens) | 2,840 |
+| 458,752 | `5ed86dff9`, no drafts | 4,589 MiB | 39.2-43.0 | 37.7 (136,077 tokens) | 2,612 |
+| 458,752 | defaults | 14,643 MiB | 67.3-70.3 | 67.6 (136,077 tokens) | 2,708 |
+
+The same release, context and prompts on a second RTX 4090 rental (a container with a 30-CPU
+quota, pinned to the GPU's NUMA node), 2026-10-20, against `c04ea310` for every `--kv-dtype`;
+decode in tok/s over the two short prompts answered twice and after the document, and its prefill,
+as `c04ea310` / current:
+
+| `--kv-dtype` | Decode, short prompts: `c04ea310` | current | Decode after the document | Prefill of the document |
+|---|---|---|---|---|
+| `bf16` | 78.0-82.6 | 78.9-86.1 | 72.8 / 74.4 | 2,861 / 3,736 |
+| `int8` | 79.9-85.9 | 79.5-85.6 | 75.0 / 75.7 | 2,842 / 3,678 |
+| `fp8` | 80.8-89.2 | 81.0-90.4 | 76.2 / 76.0 | 2,767 / 3,599 |
+| `k8v4` | 83.0-90.4 | 81.5-91.8 | 75.9 / 77.6 | 2,778 / 3,562 |
+| `nvfp4` | 76.3-84.0 | 75.9-87.8 | 72.7 / 77.0 | 2,774 / 3,546 |
+| `rk8v4` | 82.6-95.9 | 80.7-93.9 | 74.9 / 77.9 | 2,858 / 3,704 |
+| `rk4v4` | 80.4-89.1 | 83.5-91.6 | 74.3 / 78.9 | 2,835 / 3,667 |
+| `rk4v4-e8` | 76.5-87.6 | 79.0-91.2 | 71.9 / 73.2 | 2,865 / 3,710 |
+| `rk2v4-e8` | 69.1-74.4 | 69.2-73.3 | 60.2 / 60.9 | 2,829 / 3,667 |
+
+Decode changed by 0.956-1.062 times over the 45 measurements (geometric mean 1.016), within the
+spread of repeated runs; every answer equals `c04ea310`'s. The document prefilled 1.27-1.31 times
+as fast (two prefill buffers by default), and the first token of a short prompt after it came in
+0.45-0.71 s instead of 1.03-2.75 s (sequence images in pages pinned at startup). Startup took 0-2.9 s
+longer, most of it pinning those pages; device memory was within 80 MiB.
 
 ### MTP
 
@@ -1250,6 +1328,7 @@ On the Tesla V100 (window 28,672 tokens), short chat decodes 164.3 tok/s without
 | [Qwen3.8-Flash-Next](qwen3-8-flash-next.md#measurements) | every expert placement of the GSQ-RCO releases, MTP, perplexity against llama.cpp, AIME and GPQA | RTX 3090, 3090 Ti, 4090, 5090, PRO 6000, L40S |
 | [GGUF block formats](gguf.md#measurements) | the Qwen3.8-27B GSQ-RCO IQ3_S release against the official artifact: perplexity, reasoning benchmarks, speed | RTX 3090, 4090, 5090 |
 | [Gemma 4 26B-A4B](gemma4.md#measurements) | against llama.cpp, KV formats, the assistant's drafts, parallel streams | RTX 3090 |
+| [Field reports](performance/field-reports.md) | users' own measurements: Qwen3.8-27B IQ3_S and its Swift 1.5 fine-tune against llama.cpp, long Qwen Code and agent sessions with DFlash2 and MTP, prefix-cache hits and the time to the first token | RTX 5070 Ti, 4090, 4080 |
 | [Quality trades](maintainer/quality-trade-experiments.md) | what each precision option costs in perplexity and buys in memory or speed | RTX 3090 |
 | [Configuration calculator](config-calculator.html) | which context, KV format and speculation fit an RTX 3090, from measured sizes | RTX 3090 |
 
