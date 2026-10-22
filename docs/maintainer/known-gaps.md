@@ -18,10 +18,10 @@ log stops being written entirely, with no error.
 
 - `apps/serve/main.cpp:248` — `options = parse_serve_options(argc, argv)`, the command line only
 - `apps/serve/main.cpp:322` — `HttpServer server(options, ...)`
-- `src/serve/http_server.cpp:296` — `request_jsonl_(options_.request_log_jsonl, ...)`
+- `src/serve/http_server.cpp:304` — `request_jsonl_(options_.request_log_jsonl, ...)`
 
 The preset does not feed that `options`. `src/serve/model_catalog.cpp` turns `[*]` into
-`global_arguments`, and those are only prepended to each **model's** arguments (line 204), which
+`global_arguments`, and those are only prepended to each **model's** arguments (line 209), which
 reach `parse_serve_options` → `GenerationService`. `GenerationService` never constructs an
 `HttpServer`.
 
@@ -56,3 +56,40 @@ rather than the process's.
 
 **Not yet audited:** whether any other preset `[*]` option is consumed by the `HttpServer` and so
 affected the same way.
+
+## Dense attention: the BF16 cases and the packed-GQA prompt tier fail their oracles
+
+**Status:** open, pre-existing on `master` since the 2026-10-19 upstream merge (`5600393d`). The
+2026-10-21 upstream merge does not touch it: `git diff master..HEAD -- src/ops/softmax_attention
+tests/ops/softmax_attention tests/ops/op_tester.h` is empty.
+
+**What.** Four bundled tests are red on the RTX 3090 (GPU 1, free device, 24 GB):
+
+```bash
+CUDA_VISIBLE_DEVICES=1 ctest --test-dir build-sm86 -R "^ninfer_softmax_attention(_test|_dflash2_test|_pack_gqa_test|_wide_test)$"
+```
+
+- `ninfer_softmax_attention_test`, `..._dflash2_test` and `..._wide_test` report
+  `reduction criterion failed at index ...` with deltas far past rounding (`actual=-11.1875
+  reference=-0.00579883`), only in `bf16` cases, cached and plain, mapping `identity`, `offset` and
+  `fragmented`.
+- `ninfer_softmax_attention_pack_gqa_test` throws `cudaMalloc failed: cudaErrorMemoryAllocation:
+  out of memory` on that same free device (a 20 GiB allocation succeeds there, so the request is
+  larger than the card rather than the card being full).
+
+The 2026-10-12 full run (`logs/ctest-merge.log`) passed all four, and the only dense-attention
+change since is in `src/ops/softmax_attention/dense/causal_cache/small_t.cu` / `small_t.cuh`
+(`242de2cf`, carried into `master` by `5600393d`): the BF16 tile-aligned split count
+(`causal_small_t_split_count`), the extra peak window in `causal_small_t_launch_capacity`, and the
+int8 geometry guard. Those paths are the prime suspect; the failing runs above are all BF16 or
+packed-GQA, which is where that change acts.
+
+**Why it matters to us.** Our served profiles use `--kv-dtype rk4v4` / `rk8v4`, which are not the
+failing cases, but `--kv-dtype bf16` is the executable default, so a default launch reaches the red
+path.
+
+**What a fix touches.** Rerun with each failing case isolated (`--pack-gqa-only`, `--wide-only`,
+`--quantized-depth-only`) and compare `causal_small_t_split_count` / `launch_capacity` against the
+envelope the reducer allocates; the int8 route guard in the same commit is the other candidate.
+Then either correct the partition/capacity or, if the change is only valid for the verify window,
+gate it as its comment says it is.
