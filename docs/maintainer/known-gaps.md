@@ -93,3 +93,69 @@ path.
 envelope the reducer allocates; the int8 route guard in the same commit is the other candidate.
 Then either correct the partition/capacity or, if the change is only valid for the verify window,
 gate it as its comment says it is.
+
+## Flash-Next: the CPU share can wedge the engine against the device's `prepared` spin
+
+**Status:** open. Worked around in our deployment with `NINFER_CUDA_SYNC=blocking`, not fixed in the
+code.
+
+**What.** A streaming request on `qwen38-flash-next-fast` (8,296-token prompt, two tools, about
+10,000 output tokens) stopped producing tokens and never finished. The engine stayed at GPU 100%
+and about 494% CPU, logging `throughput | 5.0s | running 1 (decode-ready 1)` with no token count,
+for as long as it was left running (over 10 minutes). The request never returns and the only way
+out is restarting the process; the HTTP client waits forever.
+
+**Evidence.** `gdb -p <pid> -batch -ex "thread apply all bt"`, 43 threads, three groups:
+
+- The miss-service thread is in `ExpertMisses::Impl::serve_request` (`expert_misses.cu:642`) →
+  `compute_cpu` (`:496`) → the `issue` lambda → `cudaEventRecord` (`:693` / `:796`) →
+  `cuEventRecord` → blocked on a `pthread_rwlock_rdlock` inside libcuda.
+- The engine thread is inside `cudaStreamSynchronize`.
+- Eight threads are inside `CpuSpinPool::work`, spinning.
+
+**Mechanism.** The verify kernel's `wait_box` spins on `box->prepared` until it matches the request
+sequence (`expert_misses.cu:151`, `__nanosleep(128)`). The host publishes it at the very end of
+`serve_request` (`:847`), after the CPU share has recorded its events and issued its copies. The
+engine reaches its stream synchronization while that kernel is still spinning; with
+`cudaDeviceScheduleAuto` (what this host gets, logged at startup as `CUDA sync auto`) the
+synchronization spins too and the miss thread's next CUDA call blocks on the driver's context
+lock. Nobody reaches line 847, so the device waits forever, and the CPU pool spins because the work
+it feeds never completes. The exact lock discipline is inside the driver; the stacks above are the
+observable evidence for the circular wait.
+
+**Trigger.** One decode round where the CPU share has work (`--expert-dma-share auto` is the
+default) and the engine synchronizes its stream before the host has published. It is a race: the
+same binary and profile did **not** hang on
+
+- 18,000 tokens without tools (176 s, decode falls to ~41 t/s as the 32k context fills), and
+- 15,000 tokens with a reused 8k prefix plus streaming (104 s, ~150 t/s).
+
+Length, prefix reuse and streaming are not sufficient on their own; tool calls were present in the
+request that hung and not in the two that did not, so they remain the one difference not exercised.
+
+**How to see it.** The request log shows a `request_start` with no matching `request_done` and
+`throughput` events with `running 1 (decode-ready 1)` and no token count. `nvidia-smi` shows the
+engine's GPU pegged at 100% while the client receives nothing. Attach with the `gdb` command above
+before restarting, or the evidence is lost.
+
+**Not the same as the OOM burst.** Around the start of the affected request the journal repeats
+`CUDA cleanup failed during cudaSetDevice: cudaErrorMemoryAllocation` (VRAM was at 23.6 GiB of 24
+GiB). That comes from upstream's new threads restoring the previous device (0, which Lemonade
+fills) instead of the engine's; our `c14f21dd` bound the miss service's own threads, but not every
+new thread. It is harmless on its own, but it marks the memory pressure of that window.
+
+**Workaround.** `Environment=NINFER_CUDA_SYNC=blocking` in `ninfer-router.service`, which selects
+`cudaDeviceScheduleBlockingSync`: the synchronization releases the CPU instead of spinning, so the
+miss thread's CUDA calls proceed and `prepared` is published. Measured on the 2k A/B with the draft
+floor: 151.54 / 151.59 t/s against 150.3 with `auto`, i.e. no cost outside run-to-run noise.
+`yield` is the untested alternative. `--expert-dma-share 1` also removes the risk by removing the
+CPU share, at a measured 8.8% (135.6 vs 147.5 t/s).
+
+**What a fix touches.** Host progress must not depend on a CUDA call that can serialize behind the
+engine's stream synchronization. The narrowest fix is to publish a first-stage `prepared` before
+any CUDA call and issue the copies against a second mailbox state the device only consumes after
+it has the products (the box already carries a `requested`/`prepared` pair; it needs a stage
+between them). The robust one is a bounded device wait that falls back to the GPU computing the
+unpublished experts, which changes the split accounting. A third option is to make
+`cudaDeviceScheduleBlockingSync` the default whenever host residency and a CPU share are both on;
+that is a startup policy change in `src/core/device.cu:161`, not a fix of the ordering.
