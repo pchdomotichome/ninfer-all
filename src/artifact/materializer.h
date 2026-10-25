@@ -1,12 +1,14 @@
 #pragma once
 
 #include "artifact/schema.h"
+#include "artifact/selection.h"
 #include "core/arena.h"
+#include "core/host_pages.h"
 #include "core/device.h"
 #include "core/evictable_weight_pool.h"
 #include "core/vmm.h"
 #include "core/weight_view.h"
-#include "ninfer/types.h"
+#include "ninfer/startup.h"
 
 #include <memory>
 #include <optional>
@@ -33,6 +35,10 @@ struct DevicePlacement {
     // Set when the row-split object is permuted into the panel layout after every upload
     // (Binder::panel_device); the device parent then carries QuantLayout::RowSplitPanel.
     bool panel = false;
+    // Set for a piece of a stored object (Binder::select_device): `object` is then a handle past
+    // the artifact's objects, and the bytes are `selection` of `source`.
+    std::optional<ObjectHandle> source;
+    std::optional<ObjectSelection> selection;
 };
 
 // Offset inside the one page-locked Host block (Residency::Pinned).
@@ -53,6 +59,8 @@ struct HostPlacement {
 struct MaterializationPlan {
     const Reader* source            = nullptr;
     std::size_t object_count        = 0;
+    // Pieces of stored objects, handles [object_count, object_count + selected_count).
+    std::size_t selected_count      = 0;
     std::uint64_t prior_read_bytes  = 0;
     std::uint64_t owned_value_bytes = 0;
     // One device arena per pipeline rank. Entry 0 is the primary device and always exists, so a
@@ -174,7 +182,7 @@ private:
     // a single-device load holds exactly one entry, which is the only one an offload-free model
     // ever touches.
     std::vector<std::unique_ptr<DeviceArena>> arenas_;
-    std::unique_ptr<PinnedHostBuffer> pinned_;
+    std::unique_ptr<HostPages> pinned_;
     std::vector<ObjectStorage> objects_;
     MaterializationStats stats_;
 };

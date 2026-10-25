@@ -128,6 +128,27 @@ same card in any build that runs it on the same tier. `DeviceContext` admits ran
 compute capabilities when each runs the build's code (`docs/maintainer/pipeline-stages.md`).
 Compile time and binary size grow with the number of architectures.
 
+`NINFER_CUDA_PRUNE_PTX=ON` runs NVIDIA `nvprune` on CUDA static archives before host linking.
+It retains all configured SASS targets and host code, and removes PTX. Object-cache entries remain
+unmodified. Windows release builds enable it to reduce image size; local and Linux builds default
+to OFF. A pruned build needs a GPU compatible with one of its SASS images, with no PTX fallback
+for other targets.
+
+Windows releases also enable `NINFER_WINDOWS_KERNEL_DLL` (local default OFF). The GGML kernels
+use a shared library with the same architecture set, while the other components remain static.
+The existing bridge exposes functions and plain values; it imports no mutable globals or virtual
+tables. CMake exports those functions and stages the DLL beside consumers. The DLL is not passed
+to `nvprune`, which accepts static archives and relocatable objects, so it retains PTX.
+Compilation uses an object library with the static build's target name and flags; a separate
+target links those objects into the DLL. DLL export definitions therefore do not affect the
+CUDA compilation target.
+The DLL also owns the device-tier probe and its cache, compiled as a separate object library.
+Both the GGML bridge and static Ops call its exported functions, so there is one cache and no
+circular library dependency. With the DLL option off, the probe remains in the Ops archive.
+The compile PDB is fixed to `CMakeFiles/ninfer_ggml_quants.dir/ninfer_ggml_quants.pdb` in both modes:
+CMake otherwise changes `/Fd`
+from the static library's named PDB to a directory for object libraries, changing the cache key.
+
 Product commands and prerequisites are in the README's [Quick start](../../README.md#quick-start) and
 [Building](../../README.md#building) sections; test and measurement workflows live in
 [tests](../../tests/README.md) and [benchmarks](../../bench/README.md).
@@ -267,6 +288,34 @@ gain to it on a new architecture or toolchain.
 Source-list maintenance must preserve language, architecture, RDC mode, device-link ownership
 and numerical compiler options. Splitting a manifest does not reduce kernel instantiation work
 or justify combining shape translation units or enabling unity builds.
+
+## Include boundaries
+
+The value types of the in-tree interface live in one header per domain under `include/ninfer/`:
+
+| Header | Types |
+|---|---|
+| `base.h` | `TokenId`, shared limits and defaults |
+| `model_enums.h` | Engine purpose, KV capacity mode, speculative drafting, weight residency |
+| `kv_cache_storage.h` | `KvCacheStorage` (`--kv-dtype`) |
+| `startup.h` | startup phases, events and observer |
+| `engine_options.h` | `EngineOptions` and the options it holds |
+| `request.h` | requests, prompts, media, tool calls, streamed output, `GenerationResult` |
+| `observability/execution.h` | per-request timings, speculative counters, materialization diagnostics |
+| `observability/resources.h` | memory and resource summaries |
+| `observability/snapshot.h` | `RuntimeStats`, model metadata and residency, slot state, `LoadSummary` |
+
+`include/ninfer/types_fwd.h` declares every struct, class and enum of these headers. A header that
+names a type only by reference or pointer, or an enum without its enumerators, includes
+`types_fwd.h` instead of the defining header; the file that reads the members includes the
+definition. `include/ninfer/types.h` lists all of them, and only `include/ninfer/engine.h` includes
+it, which also keeps the declarations consistent with the definitions. Other code includes the
+header that defines the types it uses, so a change to one domain recompiles only the code of that
+domain. CUDA translation units under `src/` take only `base.h`, `model_enums.h`,
+`kv_cache_storage.h` and `startup.h`. `scripts/check-include-boundaries.py` fails when a file other
+than `engine.h` includes `ninfer/types.h`, when a `.cu` under `src/` reaches `engine.h`,
+`engine_options.h`, `request.h` or `observability/`, or when `types_fwd.h` and the definitions
+disagree; CI runs it.
 
 ## Consumers and verification
 

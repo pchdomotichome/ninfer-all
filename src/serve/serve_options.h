@@ -1,6 +1,10 @@
 #pragma once
 
-#include "ninfer/types.h"
+#include "ninfer/base.h"
+#include "ninfer/engine_options.h"
+#include "ninfer/kv_cache_storage.h"
+#include "ninfer/model_enums.h"
+#include "ninfer/request.h"
 #include "product/logging/logging.h"
 #include "serve/request.h"
 
@@ -68,6 +72,8 @@ struct ServeOptions {
     std::vector<int> devices;
     // Layers per stage, one count per entry of `devices`. Empty lets the engine choose.
     std::vector<std::uint32_t> stage_layers;
+    // The `devices` share every layer instead (tensor parallelism).
+    bool tensor_parallel = false;
     // Qwen3.8-Flash-Next: where the expert banks live, and where its n-gram table comes from.
     ExpertResidency expert_residency = ExpertResidency::Device;
     std::optional<std::uint64_t> expert_cache_bytes;
