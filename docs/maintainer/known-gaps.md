@@ -159,3 +159,70 @@ between them). The robust one is a bounded device wait that falls back to the GP
 unpublished experts, which changes the split accounting. A third option is to make
 `cudaDeviceScheduleBlockingSync` the default whenever host residency and a CPU share are both on;
 that is a startup policy change in `src/core/device.cu:161`, not a fix of the ordering.
+
+## Flash-Next 256k profile budgets 8x the host KV the reference engine needs
+
+**Status:** open, pending measurement.
+
+**What.** `[qwen38-flash-next-256k-hybrid]` sets `host-kv-mib = 24576`. Strata, running the same
+IQ3_XXS quant at `--max-context 262144 --kv int8 --kv-resident 32768`, keeps the entire 262k KV in
+**3.09 GiB** of pinned RAM (`KV streaming: 32768 of 262144 cells per QSA layer in VRAM, the K/V in
+3.09 GiB of pinned RAM`). On a 77 GiB box that already pins ~40 GiB of experts, a 24 GiB KV budget
+competes with the expert arena and buys nothing measured.
+
+**How it showed up.** `[qwen38-flash-next-iq3xxs]` holds `kv-capacity = 262144` with `rk4v4`
+entirely in VRAM and measured 80.4 t/s at 262k; the same quant at 32768 measures ~93 t/s
+(`references/ab-iq3xxs-32k-tetris-2026-10-22.md`). The 262k path has never been measured with a
+host-KV budget sized like the reference engine's, so the 80.4 number conflates capacity cost with
+budget size.
+
+**How to see it.** Run one request per budget at 262k and read `ctx.occupancy.host_kv_bytes` in
+`/root/ninfer-lab/logs/server.requests.jsonl`; it reports what was actually allocated rather than
+what the preset asked for.
+
+**What a fix touches.** Nothing in the engine if the budget is simply wrong: lower `host-kv-mib`
+in the 256k profiles to cover the real KV size with headroom, and confirm decode t/s at 262k
+against the 32k baseline. Only if a small budget starves the pool does this become a sizing bug in
+how the budget is split between pool and snapshots.
+
+## Coding A/B: the reduced preset-parser test does not discriminate, and the 32k Flash profiles thrash
+
+**Status:** open, evaluation/test gap. No engine code change.
+
+**What.** On 2026-10-23 we ran the same reduced C++ preset-parser task through four models in real
+OpenCode sessions with the same prompt, repo and tools. Three passed the visible and hidden tests:
+35B Compact (`apex35b-mtp`) in 4:25 with 54 tool calls, 5 errors and +101/−40; 27B Q4 (`dirk-27b`)
+in 3:19 with 15 tool calls, 0 errors and +49/−7; Flash-Next fast 32k
+(`qwen38-flash-next-fast`) in 49:27 across two sessions with 144 tool calls, 8 errors and
++67/−43. IQ3XXS 32k did not finish: after 46:44 it still did not compile because it replaced the
+public `Preset parse_preset(std::istream&)` API with `Presets parse_presets(const std::string&)`
+and then tried to edit a non-existent `ini.cpp`.
+
+**Why it matters.** Pass/fail on this task does not separate the models; process and edge-case
+fidelity do. The 35B is the throughput/context choice (168 t/s, 262k), but its generated parser maps
+`\n` and `\t` to newline/tab instead of the literal `n`/`t` the contract requires, treats a quote in
+an unquoted value as opening a quoted region, and is lenient with trailing junk after a closing
+quote or `]`. The 27B was the cleanest process and smallest diff, but also accepts trailing junk and
+drops escaped edge whitespace. Flash-Next fast produced the strictest implementation, yet spent
+3.1M input tokens re-reading the repo and never delivered the required report. At 32k it is not a
+coding agent; at 256k it is still slow at long context (~28.7 t/s at 104k) and competes for host RAM.
+
+**Coverage gap.** The hidden suite does not cover `\n`/`\t` as literal escapes, escaped leading or
+trailing whitespace in unquoted values, trailing junk after a closing quote or `]`, or an
+unterminated quote. The extra check we ran (`extra_check.cpp`, outside the repo) showed the 27B and
+Flash solutions drop both leading and trailing escaped spaces, while the 35B preserves the leading
+space but drops the trailing one; 35B additionally fails the `\n`/`\t` cases. Do not treat a
+hidden-test pass as full contract coverage.
+
+**How to see it.** `/root/ninfer-lab/references/ab-coding-preset-parser-2026-10-23.md` has the tables
+and per-run detail; `/tmp/opencode/ab-test/` has the kit, `results.md`, `extra_check.cpp` and the
+four run directories; the session records are in `~/.local/share/opencode/opencode.db`
+(`session_v2`, `session_message`).
+
+**What a fix touches.** Add those missing cases to the hidden suite, then run a second A/B on a real
+ninfer bug or a code review with an injected bug. Use the same context window for every model, a hard
+30-minute stop, a required four-part report, and record pass/fail, wall time, tool calls, errors and
+input tokens. No engine change follows from this entry; the model-role decision is 35B daily with a
+test gate, 27B bounded reviewer/worker, Flash-Next 256k only for genuine long-context escalation, and
+IQ3XXS out.
+

@@ -238,8 +238,8 @@ def validate(gguf: GGUFFile) -> bool:
         if info.shape != shape:
             raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
         if kind == "ssm_pair":
-            # GGUF releases disagree on this pair: BF16, Q8_0 or a k-quant.
-            if not stored and info.type_name != "BF16":
+            # GGUF releases disagree on this pair: F32, BF16, Q8_0 or a k-quant.
+            if not stored and info.type_name not in ("BF16", "F32"):
                 raise ValueError(f"{gguf.path}: {name} is {info.type_name} {info.shape}")
         elif kind == "blocks":
             if not stored:
@@ -355,8 +355,12 @@ def _gdn(gguf: GGUFFile, g: str, n: str) -> dict[str, tuple[LogicalSource, bool]
         ("a_projection", "ssm_alpha.weight"),
         ("b_projection", "ssm_beta.weight"),
     ):
-        if gguf.info(g + tensor).type_name == "BF16":
+        type_name = gguf.info(g + tensor).type_name
+        if type_name == "BF16":
             words = _untile(gguf.read_bf16_words(g + tensor), 1)
+        elif type_name == "F32":
+            values = gguf.read_direct(g + tensor)
+            words = _untile(torch.from_numpy(values).to(torch.bfloat16).view(torch.int16).numpy(), 1)
         else:
             values = _dequantize(gguf, g + tensor, 0, GDN_VALUE_HEADS)
             words = _untile(values.to(torch.bfloat16).view(torch.int16).numpy(), 1)
