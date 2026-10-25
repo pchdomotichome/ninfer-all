@@ -17,6 +17,7 @@
 #include "models/expert_profile.h"
 #include "models/gemma4/kv_format.h"
 #include "models/gemma4/model.h"
+#include "ninfer/ops/rope.h"
 
 #include <cuda_runtime.h>
 
@@ -60,6 +61,11 @@ struct ExecutorOptions {
     // bus times. CPU threads: 0 for one per physical core.
     std::optional<float> expert_dma_share;
     std::uint32_t expert_cpu_threads = 0;
+    // YaRN past the model's native window (a factor above one) for the full-attention blocks'
+    // rotation, the assistant's included: their proportional schedule takes YaRN's frequencies,
+    // and the queries the square of its attention factor. The sliding-window blocks never see a
+    // distance past their window and keep their rotation. Inactive keeps every rotation as is.
+    ops::RopeYarn rope_yarn;
 };
 
 // One media item's units in a prompt chunk: consecutive units (an image, or frames of a video) of
@@ -136,6 +142,13 @@ public:
     // whole in one chunk.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {});
+    // Branches of a text prompt in one pass, each continuing the sequence from its position:
+    // branch b runs `lengths[b]` of `tokens` (in branch order, at most prefill_chunk in all, at
+    // most kMaxLogitRows branches) at the positions after the sequence's, seeing the sequence's
+    // keys and its own, no other branch's. Leaves the logits of each branch's last token in
+    // logits(), one column per branch in order. The sequence keeps its position and window.
+    void forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                          std::span<const std::uint32_t> lengths);
     // Whether prompt chunks may carry media.
     [[nodiscard]] bool vision() const noexcept;
     // The device time the last forward() spent on its media (encoding and placing its soft

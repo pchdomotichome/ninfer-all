@@ -392,6 +392,7 @@ ninfer::PromptInput to_prompt_input(const GenerationRequest& request,
     input.options.chat_template_kwargs_json        = semantics.chat_template_kwargs_json;
     input.options.graft                            = semantics.graft;
     input.options.add_vision_id                    = false;
+    input.options.speculative_drafting             = request.speculative_drafting;
     const std::vector<const ToolDefinition*> tools = effective_tools(request);
     input.options.tool_jsons.reserve(tools.size());
     for (std::size_t index = 0; index < tools.size(); ++index) {
@@ -481,7 +482,9 @@ ninfer::RequestOptions to_request_options(const GenerationRequest& request,
             options.execution.post_thinking_sampling->presence_penalty = 0.0F;
         }
     }
-    options.execution.logprobs = request.logprobs;
+    options.execution.logprobs       = request.logprobs;
+    options.execution.readout_tokens = request.readout_tokens;
+    options.execution.speculative_drafting = request.speculative_drafting;
     options.output.raw                     = false;
     options.output.preserve_special_tokens =
         request.structured_output.kind == StructuredOutputKind::None &&

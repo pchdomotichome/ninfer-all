@@ -100,6 +100,12 @@ void vector_swiglu(GgmlType type, const void* weight, std::int64_t row_bytes, in
 // Activation for the matrix kernel, laid out for the type's scale/sum schedule. Types that share a
 // schedule share an activation, see matrix_activation_layout().
 [[nodiscard]] int matrix_activation_layout(GgmlType type);
+// Whether the type's matrix activation keeps each 32 values' sum in F16 (Q4_0, Q4_1, Q5_1, Q4_K,
+// Q5_K, IQ1_S): a sum past 65504 is infinite there, so callers whose rows can reach it scale them.
+[[nodiscard]] bool matrix_activation_f16_sums(GgmlType type);
+// Whether the type's vector dot reads each 32 values' F16 sum of its vector activation (Q4_K, Q5_K,
+// IQ1_S): the same limit holds there.
+[[nodiscard]] bool vector_activation_f16_sums(GgmlType type);
 [[nodiscard]] std::size_t matrix_activation_bytes(int k, int columns);
 void quantize_matrix_activation(GgmlType type, const __nv_bfloat16* x, int k, int columns,
                                 const std::int32_t* input_columns, void* out, cudaStream_t stream);
@@ -123,6 +129,11 @@ void matrix_product(GgmlType type, const void* weight, std::int64_t row_bytes, i
 void quantize_matrix_activation_padded(GgmlType type, const __nv_bfloat16* x, int k, int columns,
                                        const std::int32_t* input_columns, void* out,
                                        cudaStream_t stream);
+
+void matrix_product_bf16(GgmlType type, const void* weight, std::int64_t row_bytes, int rows,
+                         int k, const void* activation, int columns, __nv_bfloat16* out,
+                         std::int64_t out_column_stride, float* partial, void* fixup,
+                         cudaStream_t stream, bool accumulate = false, bool tail = false);
 
 // out <- epilogue(in) for an FP32 [rows, columns] plane whose columns are `in_column_stride` apart.
 void store_plane(const float* in, std::int64_t in_column_stride, int rows, int columns,

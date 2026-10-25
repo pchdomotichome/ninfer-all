@@ -36,6 +36,7 @@ set(ninfer_op_tests
   scatter
   scatter_bf16_batch
   target_logprobs
+  readout_logprobs
   paged_kv_window
   logprob_topk
   position)
@@ -236,6 +237,10 @@ ninfer_add_op_test(ninfer_gdn_input_proj_conv_snapshot_test
 
 ninfer_add_op_test(ninfer_gdn_input_proj_conv_record_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_input_proj_conv_record.cpp"
+  LIBRARIES ninfer_ops)
+
+ninfer_add_op_test(ninfer_gdn_projected_conv_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_projected_conv.cpp"
   LIBRARIES ninfer_ops)
 
 ninfer_add_op_test(ninfer_gated_delta_net_replay_record_test
