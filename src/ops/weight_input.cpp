@@ -211,7 +211,7 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
     if (std::any_of(inputs.begin(), inputs.end(), gguf_parent)) {
         // The GGUF branch below is geometry-agnostic: it lays the parts out from the row counts
         // it reads off the matrices, so it needs an admitted geometry, not a particular one.
-        require(dense || dense_share || qwen9 || qwen4,
+        require(dense || moe || dense_share || qwen9 || qwen4,
                 "input projection: GGUF parts need an admitted geometry");
         const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
         const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);
