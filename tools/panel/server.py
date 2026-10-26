@@ -263,14 +263,14 @@ class Baselines:
         # Before a baseline exists the only possible rule is "this is not inference
         # speed": 5 tok/s is the floor of a healthy GPU.
         self.slow_streak = self.slow_streak + 1 if rate < self.ABSOLUTE else 0
-        self._raise("decode_suspiciously_slow", "decode sospechosamente lento",
+        self._raise("decode_suspiciously_slow", "decode suspiciously slow",
                     "%.1f tok/s" % rate, "serious" if self.slow_streak >= self.STREAK else "ok")
 
         if n < self.MIN_SAMPLES:
             return
         threshold = median * self.RATIO
         self.streak = self.streak + 1 if rate < threshold else 0
-        self._raise("decode_below_baseline", "decode muy por debajo de su norma",
+        self._raise("decode_below_baseline", "decode far below its baseline",
                     "%.1f tok/s · baseline %.1f (median of %d samples, %s)"
                     % (rate, median, n, model),
                     "critical" if self.streak >= self.STREAK else "ok")
@@ -1852,7 +1852,7 @@ class API:
 
     def start(self, body: dict) -> tuple[int, dict]:
         if not self.config()["aiperf"]["ready"]:
-            return 503, {"error": "AIPerf no disponible: " + self.config()["aiperf"]["why"]}
+            return 503, {"error": "AIPerf is not available: " + self.config()["aiperf"]["why"]}
         profile = body.get("profile")
         dataset = body.get("dataset")
         if not profile or not dataset:
@@ -2115,8 +2115,8 @@ def main() -> int:
     host, port = cfg["panel"]["host"], cfg["panel"]["port"]
     ready, why = bench.aiperf_ready(cfg)
     print(f"panel ninfer   http://{host}:{port}")
-    print(f"AIPerf         {'listo' if ready else 'NO DISPONIBLE — ' + why}")
-    print(f"registro       {cfg['aiperf']['registry']}")
+    print(f"AIPerf         {'ready' if ready else 'NOT AVAILABLE — ' + why}")
+    print(f"registry       {cfg['aiperf']['registry']}")
     ThreadingHTTPServer((host, port), Handler).serve_forever()
     return 0
 

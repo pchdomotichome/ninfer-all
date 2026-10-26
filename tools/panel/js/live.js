@@ -283,13 +283,13 @@ function renderNow(d, load, cap, occ, req, loadOk, rates){
   if (worst){
     const n = alerts.length;
     renderVerdict(worst==='critical'?'bad':'warn',
-      n===1 ? (alerts[0].title) : `${n} alertas`,
+      n===1 ? (alerts[0].title) : `${n} alerts`,
       n===1 ? '' : alerts.map(a=>a.title).join(' · '));
   }
   else if (ids.some(id=>st(id)==='loading')) renderVerdict('warn', 'loading model', detail);
   else if (running>0)                          renderVerdict('good', 'decoding', `${running} in flight · ${detail}`);
   else if (ids.some(id=>st(id)==='loaded'))    renderVerdict('good', 'idle', detail);
-  else if (ids.some(id=>st(id)==='suspended')) renderVerdict('idle', 'suspendido · vive en el host', detail);
+  else if (ids.some(id=>st(id)==='suspended')) renderVerdict('idle', 'suspended · lives on the host', detail);
   else if (ids.some(id=>st(id)==='sleeping'))  renderVerdict('idle', 'sleeping · wakes on the next request', detail);
   else                                         renderVerdict('idle', 'no model loaded', 'free VRAM · load one to see occupancy and KV');
 

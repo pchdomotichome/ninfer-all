@@ -33,7 +33,8 @@ SPANISH = re.compile(
     r"corridas|favorito|contexto|residencia|aceptados|arquitectura|capas|"
     r"concurrencia|correr|errores|seg|objetivo|promedio|protocolo|tensores|"
     r"verificado|promedio|descargados|encolado|admitidos|liberar|sobrevive|"
-    r"ultima|ultimo|primera|queda|haber|puede|deben|vamos|estara|estar)\b", re.I)
+    r"ultima|ultimo|primera|queda|haber|puede|deben|vamos|estara|estar|"
+    r"muy|debajo|norma|lento|sospechosamente|lentitud|disponible|registro|alertas|suspendido|vive)\b", re.I)
 
 ACCENTS = re.compile(r"[áéíóúñÁÉÍÓÚ¿¡]")
 
@@ -41,7 +42,15 @@ ACCENTS = re.compile(r"[áéíóúñÁÉÍÓÚ¿¡]")
 NOT_LABEL = re.compile(r"[<>{};()=]|https?:|//|\{\{|\$\{|=>|\.\w|--\w|\bnone\b")
 
 TAGS = re.compile(r">([^<>{}]{2,})<")
-QUOTES = re.compile(r"'([^'\n]{3,})'|\"([^\"\n]{3,})\"")
+# A label can also be the whole of a template literal, and most labels are
+# arguments or template pieces of a call line, which NOT_LABEL drops for its
+# parenthesis. Only selectors and css hooks are skipped here.
+LITERAL = re.compile(r"`([^`\n]{3,})`|'([^'\n]{3,})'|\"([^\"\n]{3,})\"")
+SELECTOR = re.compile(r"^[#.[][\w#.[\]=\"'-]*$")
+# Python literals are scanned raw: a label passed as an argument
+# (`self._raise("key", "title", ...)`) is invisible to the TAGS pass, and
+# NOT_LABEL drops it for its parenthesis.
+DOUBLE = re.compile(r'"([^"\n]{3,})"')
 
 
 def candidates(path: pathlib.Path):
@@ -55,17 +64,23 @@ def candidates(path: pathlib.Path):
                 yield n, text
         # A literal holding markup is a template: its quoted attributes were
         # already covered by the TAGS pass, and scanning them is pure noise.
+        if path.suffix == ".py":
+            for m in DOUBLE.finditer(line):
+                text = m.group(1).strip()
+                if len(text) >= 3:
+                    yield n, text
+            continue
         if path.suffix != ".js" or "<" in line:
             continue
-        for m in QUOTES.finditer(line):
-            text = (m.group(1) or m.group(2)).strip()
-            if len(text) >= 3 and not NOT_LABEL.search(text):
+        for m in LITERAL.finditer(line):
+            text = (m.group(1) or m.group(2) or m.group(3)).strip()
+            if len(text) >= 3 and not SELECTOR.match(text):
                 yield n, text
 
 
 def main() -> int:
     hits = 0
-    for pattern in ("index.html", "css/panel.css", "js/*.js"):
+    for pattern in ("index.html", "css/panel.css", "js/*.js", "server.py"):
         for path in sorted(HERE.glob(pattern)):
             for n, text in candidates(path):
                 bad = SPANISH.search(text)

@@ -58,7 +58,7 @@ async function boot(){
     return;
   }
   const a = state.cfg.aiperf;
-  $('#hdrsub').textContent = a.ready ? ('aiperf ' + a.why) : 'AIPerf no disponible';
+  $('#hdrsub').textContent = a.ready ? ('aiperf ' + a.why) : 'AIPerf not available';
   const pf=$('#f-profile');
   pf.innerHTML = state.cfg.benchmarks.map(b=>
     `<option value="${b.id}">${esc(b.label)}</option>`).join('');
