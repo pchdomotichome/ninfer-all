@@ -380,6 +380,10 @@ class API:
         self._gpu_cache: dict = {"online": False}
         self._build_ts = 0.0
         self._build_cache: tuple = ("", {})
+        self._ready_ts = 0.0
+        self._ready: tuple = (False, "")       # aiperf_ready: spawns a subprocess
+        self._help_key: tuple | None = None    # binary identity behind _help_flags
+        self._help_flags: list = []
         self.baselines = Baselines(Path(cfg["panel"].get("state_file") or
                                         (HERE / "panel-state.json")))
         self.baselines.start(cfg["ninfer"]["url"])
@@ -408,8 +412,13 @@ class API:
 
     # ---------------------------------------------------------------- routes
     def unquote_text(self, v): return v.strip().strip("'\"")
+    READY_TTL = 300.0       # aiperf --version per /api/config call was a subprocess each time
+
     def config(self) -> dict:
-        ready, why = bench.aiperf_ready(self.cfg)
+        now = time.time()
+        if not self._ready_ts or now - self._ready_ts > self.READY_TTL:
+            self._ready, self._ready_ts = bench.aiperf_ready(self.cfg), now
+        ready, why = self._ready
         ap = self.cfg.get("aiperf", {})
         nin = self.cfg.get("ninfer", {})
         url = nin.get("url", "").rstrip("/")
@@ -859,20 +868,24 @@ class API:
 
     def help_flags(self) -> tuple[int, dict]:
         """
-        ninfer-serve flags parsed from --help, for the recipe form. Read live: if
-        the binary changes, the form changes with it.
+        ninfer-serve flags parsed from --help, for the recipe form. The binary's own
+        help is the source: when the binary changes, the flags change with it.
         """
         binary = self.cfg.get("ninfer", {}).get("binary", "")
         if not binary or not Path(binary).is_file():
             return 503, {"error": f"the binary {binary} does not exist ([ninfer] binary)"}
-        try:
-            out = subprocess.run([binary, "--help"], capture_output=True,
-                                 text=True, timeout=30)
-        except (OSError, subprocess.SubprocessError) as err:
-            return 500, {"error": str(err)[:200]}
-        text = out.stdout or out.stderr
-        flags = self._parse_help(text)
-        return 200, {"flags": flags, "binary": Path(binary).name}
+        # Keyed on the binary itself, not on a clock: a rebuilt binary shows its new
+        # flags at once, and the form stops paying a subprocess per load.
+        st = Path(binary).stat()
+        key = (binary, st.st_mtime_ns, st.st_size)
+        if key != self._help_key:
+            try:
+                out = subprocess.run([binary, "--help"], capture_output=True,
+                                     text=True, timeout=30)
+            except (OSError, subprocess.SubprocessError) as err:
+                return 500, {"error": str(err)[:200]}
+            self._help_key, self._help_flags = key, self._parse_help(out.stdout or out.stderr)
+        return 200, {"flags": self._help_flags, "binary": Path(binary).name}
 
     # The help of ninfer-serve wraps at 80 columns, so a flag's own line holds
     # the type and the following lines only hold prose. Reading the line alone is

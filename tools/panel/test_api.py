@@ -229,6 +229,54 @@ def test_the_event_streams_are_capped():
     assert api.subscribe(lambda e: None) is True
 
 
+def test_the_help_comes_from_the_binary_once():
+    """Each recipe-form load spawned the binary: ~0.1 s per call, 30 s if it hangs."""
+    import server
+
+    with tempfile.TemporaryDirectory() as tmp:
+        binary = Path(tmp) / "ninfer-serve"
+        binary.write_text("#!/bin/sh\necho '  --spec  Enable speculative decoding.'\n")
+        binary.chmod(0o755)
+        api = object.__new__(API)
+        api.cfg = {"ninfer": {"binary": str(binary)}}
+        api._help_key, api._help_flags = None, []
+
+        real = server.subprocess.run
+        calls = []
+
+        def counted(*a, **kw):
+            calls.append(a[0])
+            return real(*a, **kw)
+
+        server.subprocess.run = counted
+        try:
+            first = api.help_flags()
+            assert api.help_flags() == first
+            assert len(calls) == 1, calls
+            binary.write_text("#!/bin/sh\necho '  --spec  Enable speculative decoding.'\n"
+                              "echo '  --graft  Load a graft.'\n")
+            assert api.help_flags() != first
+            assert len(calls) == 2, calls
+        finally:
+            server.subprocess.run = real
+
+
+def test_the_aiperf_check_is_cached():
+    """/api/config ran `aiperf --version` every time: 0.27 s per page load."""
+    api = object.__new__(API)
+    api.cfg = {}
+    api._ready, api._ready_ts = (False, ""), 0.0
+    calls = []
+    real = bench.aiperf_ready
+    bench.aiperf_ready = lambda cfg: (calls.append(cfg), (True, "aiperf 9.9"))[1]
+    try:
+        first, second = api.config(), api.config()
+    finally:
+        bench.aiperf_ready = real
+    assert first["aiperf"]["ready"] is True and second["aiperf"]["why"] == "aiperf 9.9"
+    assert len(calls) == 1, calls
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
