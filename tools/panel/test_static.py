@@ -103,6 +103,16 @@ def main() -> int:
         check(h.status == 404, "un symlink fuera del panel deberia dar 404")
         link.unlink()
 
+    # --- inline handlers the module scope cannot reach ----------------------
+    # boot.js is a module: onclick="foo()" runs in global scope and cannot see a
+    # function imported by a module, so the click dies with ReferenceError. Four
+    # of these shipped dead in the Convert modal. Only event.<method>(...) is safe.
+    import re
+    for js in sorted((root / "js").glob("*.js")):
+        for body in re.findall(r'onclick="([^"]*)"', js.read_text(encoding="utf-8")):
+            check(re.fullmatch(r"event\.\w+\([^()]*\)", body.strip()) is not None,
+                  f"{js.name}: handler inline {body!r} solo funciona si es event.<metodo>(...)")
+
     for f in fails:
         print("FAIL:", f)
     print("OK" if not fails else f"{len(fails)} FALLAS")

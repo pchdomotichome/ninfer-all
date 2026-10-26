@@ -60,7 +60,7 @@ export async function hfSearch(q){
   box.innerHTML = hits.map(h=>`
     <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 12px;
       border:1px solid var(--line-subtle);border-radius:var(--radius-sm);margin-bottom:6px;cursor:pointer"
-      onclick="hfPick('${encodeURIComponent(h.id)}')">
+      data-act="pick" data-enc="${esc(encodeURIComponent(h.id))}">
       <span style="font:12.5px var(--mono);color:${h.gguf!==null?'var(--teal)':'var(--text)'}">${esc(h.id)}</span>
       <span style="display:flex;gap:8px;align-items:center">
         ${h.gguf!==null?'<span style="font:10px var(--mono);color:var(--green);border:1px solid rgba(52,211,153,.4);padding:1px 6px;border-radius:8px">GGUF</span>':''}
@@ -86,7 +86,7 @@ async function hfPick(encModel){
   $('#hf-results').innerHTML = `
     <div style="margin-bottom:10px;font:12px var(--mono);color:var(--dim)">
       <b style="color:var(--teal)">${esc(model)}</b> — pick a quantisation (✓ = already local, ⬇ = download):
-      <span style="float:right;cursor:pointer;color:var(--amber)" onclick="hfSearch(document.getElementById('hf-q').value)">← back</span>
+      <span style="float:right;cursor:pointer;color:var(--amber)" data-act="back">← back</span>
     </div>
     ${[...groups.entries()].map(([q, fs]) => {
       const total = fs.reduce((a,x)=>a+(x.size||0),0);
@@ -98,18 +98,17 @@ async function hfPick(encModel){
         data-files="${btoa(JSON.stringify(fs.map(x=>x.path)))}"
         data-first="${btoa(allLocal ? hfLocal.get(fs[0].path.split('/').pop())
                              : 'hf://' + model + ':' + fs[0].path)}"
-        data-total="${total}" data-local="${allLocal?'1':'0'}" onclick="hfPickRow(this)">
+        data-total="${total}" data-local="${allLocal?'1':'0'}" data-act="quant">
         <span style="font:12px var(--mono)">${esc(quantLabel(q))}
           <span style="font:10.5px var(--mono);color:var(--dim)">${fs.length>1?fs.length+' archivos · ':''}${fmtSize(total)}</span></span>
         <span style="display:flex;gap:8px;align-items:center;font:11px var(--mono)">
           <span class="hfbadge" style="color:${allLocal?'var(--green)':'var(--dim)'}">${allLocal?'✓ local':'🔗 HF'}</span>
-          ${allLocal?'':'<button data-act="dl" onclick="event.stopPropagation(); hfDl(this)" style="padding:3px 8px" title="Download to inbox">⬇</button>'}
+          ${allLocal?'':'<button data-act="dl" style="padding:3px 8px" title="Download to inbox">⬇</button>'}
         </span>
       </div>`;}).join('')}`;
 }
 
 function hfPickRow(el){
-  if (el.dataset.act === 'dl') return;      // the click was on the download button
   const model = atob(el.dataset.model);
   const val = atob(el.dataset.first);
   const label = val.split('/').pop();
@@ -304,5 +303,16 @@ export function wireHfSearch(){
     clearTimeout(hfTimer);
     const q = e.target.value.trim();
     if (q.length >= 3) hfTimer = setTimeout(()=>hfSearch(q), 350);
+  });
+  // One listener for the whole modal: the rows are replaced on every search, and
+  // an inline handler cannot see this module's functions (it runs in global scope).
+  $('#hf-results').addEventListener('click', e => {
+    const el = e.target.closest('[data-act]');
+    if (!el) return;
+    const act = el.dataset.act;
+    if (act === 'dl') return hfDl(el);
+    if (act === 'back') return hfSearch($('#hf-q').value.trim());
+    if (act === 'pick') return hfPick(el.dataset.enc);
+    if (act === 'quant') return hfPickRow(el);
   });
 }
