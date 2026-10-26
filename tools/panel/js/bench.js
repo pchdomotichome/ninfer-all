@@ -326,7 +326,11 @@ export async function load(){
     page:String(state.page), size:String(state.size)});
   const f = {profile:'q-profile', engine:'q-engine', spec:'q-spec', dataset:'q-dataset'};
   for (const [k,id] of Object.entries(f)) { const v=$('#'+id).value; if(v) q.set(k,v); }
-  const d = await api('/api/bench/runs?'+q);
+  let d;
+  try{ d = await api('/api/bench/runs?'+q); }
+  // Offline: the header badge says so and the last table stays with its filter;
+  // letting it throw gave an unhandled rejection every 5 s.
+  catch(e){ if (e.offline) return; throw e; }
   state.runs = d.runs; state.total = d.total;
   fillFilter('#q-profile','profile', r=>r.profile);
   fillFilter('#q-engine','engine', r=>r.engine);

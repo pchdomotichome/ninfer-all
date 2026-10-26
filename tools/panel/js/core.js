@@ -40,10 +40,28 @@ export function compPill(spec){
 export const refresh = { live: null };
 
 export async function api(path, opts){
-  const res = await fetch(path, opts);
+  let res;
+  try{
+    res = await fetch(path, opts);
+  }catch(e){
+    // fetch only rejects when the panel itself does not answer; a 4xx/5xx below is
+    // the panel telling us something, which is not offline.
+    noteOffline(true);
+    const err = new Error('panel not answering');
+    err.offline = true;
+    throw err;
+  }
+  noteOffline(false);
   const body = await res.json().catch(()=>({error:res.statusText}));
   if (!res.ok) throw new Error(body.error || res.statusText);
   return body;
+}
+
+// The polls run every 2-5 s and they all fail together when the panel is down:
+// one badge in the header says it, so nothing has to banner it every cycle.
+export function noteOffline(off){
+  const el = $('#offline');
+  if (el) el.hidden = !off;
 }
 export function flash(msg, bad){
   $('#banner').innerHTML = `<div class="${bad?'err':'ok-msg'}">${esc(msg)}</div>`;
