@@ -17,6 +17,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -2047,6 +2048,18 @@ class Handler(BaseHTTPRequestHandler):
             self._route_get()
         except BadField as err:
             self._json({"error": str(err)}, 400)
+        except Exception as err:
+            self._fail(err)
+
+    def _fail(self, err: Exception):
+        """
+        An error nobody planned for: answer 500 and leave the trace in the service log.
+
+        Without this the handler died and the client saw the connection close, which
+        reads exactly like the panel being down.
+        """
+        traceback.print_exc()
+        self._json({"error": f"{type(err).__name__}: {err}"[:300]}, 500)
 
     def _route_get(self):
         parsed = urllib.parse.urlparse(self.path)
@@ -2121,6 +2134,8 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(err)}, 400)
         except BodyTooLarge as err:
             self._json({"error": str(err)}, 413)
+        except Exception as err:
+            self._fail(err)
 
     def _route_post(self):
         parsed = urllib.parse.urlparse(self.path)

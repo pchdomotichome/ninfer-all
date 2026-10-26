@@ -6,6 +6,7 @@ or a body is untrusted: it must never pick which file gets read or written.
     python3 test_api.py
 """
 
+import contextlib
 import io
 import subprocess
 import tempfile
@@ -185,6 +186,21 @@ def test_a_failed_write_leaves_the_old_file_whole():
         finally:
             server.os.replace = real
         assert path.read_text() == '{"a": 1}'
+
+
+def test_an_unexpected_error_answers_500_and_leaves_a_trace():
+    """A route that blows up used to kill the handler: the page saw the socket close
+    and nothing said why. Now it gets a JSON 500 and the trace goes to the log."""
+    handler = object.__new__(Handler)
+    handler.sent = []
+    handler._json = lambda payload, code=200: handler.sent.append((code, payload))
+    handler._route_get = lambda: 1 / 0
+    log = io.StringIO()
+    with contextlib.redirect_stderr(log):
+        handler.do_GET()
+    assert handler.sent[0][0] == 500, handler.sent
+    assert handler.sent[0][1]["error"].startswith("ZeroDivisionError"), handler.sent
+    assert "ZeroDivisionError" in log.getvalue()
 
 
 if __name__ == "__main__":
