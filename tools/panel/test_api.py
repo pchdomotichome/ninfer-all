@@ -6,11 +6,13 @@ or a body is untrusted: it must never pick which file gets read or written.
     python3 test_api.py
 """
 
+import io
 import tempfile
 import threading
 from pathlib import Path
 
-from server import API, BadField, Handler, ProbeJob, int_field, report_name
+from server import (API, MAX_BODY, BadField, Handler, ProbeJob, int_field,
+                    report_name)
 
 
 class Roots:
@@ -88,6 +90,42 @@ def test_a_non_numeric_field_answers_400():
     handler._route_get = lambda: int_field("abc", 30)
     handler.do_GET()
     assert sent[0][0] == 400, sent
+
+
+def _body_of(headers, raw=b""):
+    """Run the real do_POST catcher around a stubbed _route_post that parses the body."""
+    handler = object.__new__(Handler)
+    handler.headers = headers
+    handler.rfile = io.BytesIO(raw)
+    handler.close_connection = False
+    handler.sent = []
+    handler._json = lambda payload, code=200: handler.sent.append((code, payload))
+    handler._route_post = lambda: handler._json({"got": handler._body()})
+    handler.do_POST()
+    return handler
+
+
+def test_an_oversized_body_answers_413():
+    """Content-Length was read unbounded: one POST could make the panel hold it all."""
+    handler = _body_of({"Content-Length": str(MAX_BODY + 1)})
+    assert handler.sent[0][0] == 413, handler.sent
+    assert handler.close_connection is True      # the body was never read
+
+
+def test_a_broken_body_answers_400():
+    """`{}` for a body that did not parse turned into a misleading field error."""
+    for headers, raw in (({"Content-Length": "abc"}, b""),
+                         ({"Content-Length": "-3"}, b""),
+                         ({"Content-Length": "5"}, b"{nope"),
+                         ({"Content-Length": "5"}, b"[1,2]")):
+        handler = _body_of(headers, raw)
+        assert handler.sent[0][0] == 400, (headers, handler.sent)
+
+
+def test_a_valid_body_still_parses():
+    handler = _body_of({"Content-Length": "13"}, b'{"model":"m"}')
+    assert handler.sent == [(200, {"got": {"model": "m"}})], handler.sent
+    assert _body_of({}).sent == [(200, {"got": {}})]
 
 
 if __name__ == "__main__":

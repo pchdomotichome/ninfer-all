@@ -37,6 +37,10 @@ DISK_PATHS = ("/mnt/models_local", "/mnt/models_fast", "/")
 MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8",
         ".css": "text/css; charset=utf-8", ".json": "application/json"}
 
+# The panel's own requests are a few KB of JSON. Anything near this is a mistake
+# or an attempt to make the process hold a large body in memory.
+MAX_BODY = 1 << 20
+
 
 class BadField(ValueError):
     """A number the client sent that cannot be read. The route answers 400."""
@@ -55,6 +59,10 @@ def int_field(value, default: int) -> int:
         return int(value)
     except (TypeError, ValueError):
         raise BadField(f"expected a number, got {value!r}") from None
+
+
+class BodyTooLarge(Exception):
+    """The request body is over the panel's cap. The route answers 413."""
 
 
 def report_name(model: str) -> str:
@@ -1990,13 +1998,28 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
     def _body(self) -> dict:
-        length = int(self.headers.get("Content-Length") or 0)
+        raw = self.headers.get("Content-Length") or 0
+        try:
+            length = int(raw)
+        except ValueError:
+            length = -1
+        if length < 0:
+            # Without a usable length the stream cannot be resynchronised: close it.
+            self.close_connection = True
+            raise BadField(f"bad Content-Length: {raw!r}") from None
+        if length > MAX_BODY:
+            # Not reading it leaves the stream out of sync: this connection is done.
+            self.close_connection = True
+            raise BodyTooLarge(f"the body is over {MAX_BODY} bytes")
         if not length:
             return {}
         try:
-            return json.loads(self.rfile.read(length))
-        except json.JSONDecodeError:
-            return {}
+            payload = json.loads(self.rfile.read(length))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            raise BadField("the body is not JSON") from None
+        if not isinstance(payload, dict):
+            raise BadField("the body must be a JSON object")
+        return payload
 
     def do_GET(self):
         try:
@@ -2075,6 +2098,8 @@ class Handler(BaseHTTPRequestHandler):
             self._route_post()
         except BadField as err:
             self._json({"error": str(err)}, 400)
+        except BodyTooLarge as err:
+            self._json({"error": str(err)}, 413)
 
     def _route_post(self):
         parsed = urllib.parse.urlparse(self.path)
