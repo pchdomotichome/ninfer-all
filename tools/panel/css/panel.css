@@ -563,3 +563,12 @@ table.rank th.lo{color:var(--blue)}
 .hf-hit:hover { border-color:var(--teal) }
 .hf-hit .r { font:12.5px var(--mono); color:var(--text); overflow:hidden; text-overflow:ellipsis }
 .hf-hit .m { font:11.5px var(--mono); color:var(--dim); white-space:nowrap }
+
+/* Below 900 px the sidebar shrinks to a 64 px rail. Hovering it, or tabbing into
+   it, expands it back: the labels and the submenus stay reachable with no JS. */
+@media (max-width: 900px){
+  body{padding-left:64px}
+  .sidenav{width:64px;padding:10px 6px;overflow:hidden;transition:width .16s ease}
+  .sidenav:hover,.sidenav:focus-within{width:214px}
+  .sidenav .brand,.sidenav nav button,.subnav{white-space:nowrap;overflow:hidden}
+}
