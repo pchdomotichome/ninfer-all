@@ -374,6 +374,16 @@ def test_the_run_sizes_are_bounded():
         assert code == 400 and name in payload["error"], (name, payload)
 
 
+def test_a_recipe_the_convert_venv_does_not_have_is_refused():
+    """The dropdown lists the venv's recipes; a hand-made body could name any string."""
+    api = object.__new__(API)
+    api.cfg = {"convert": {"venv": "", "out_dir": "/tmp"}}
+    api.convert_recipes = lambda: {"ok": True,
+                                   "recipes": {"qwen3_5_9b": "official_recipes"}}
+    code, payload = api.convert_run({"model": "m", "recipe": "nope"})
+    assert code == 400 and "nope" in payload["error"], payload
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

@@ -676,6 +676,11 @@ class API:
             return 400, {"error": "model (or base) and recipe are required"}
         if not recipe:
             return 400, {"error": "model and recipe are required"}
+        # The dropdown offers the recipes the convert venv registers; a hand-made body
+        # could send any name, and torch would only say so minutes into the job.
+        known = self.convert_recipes()
+        if known.get("ok") and recipe not in known["recipes"]:
+            return 400, {"error": f"unknown recipe: {recipe}"}
         out_dir = Path(self.cfg["convert"]["out_dir"])
         out_dir.mkdir(parents=True, exist_ok=True)
         # A GGUF source does not go in as --model: the base model is the checkpoint
