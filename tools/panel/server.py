@@ -38,6 +38,11 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
         ".css": "text/css; charset=utf-8", ".json": "application/json"}
 
 
+def report_name(model: str) -> str:
+    """The llmprobe report for a model: the router's name, minus anything path-like."""
+    return "llmprobe-" + (re.sub(r"[^A-Za-z0-9_.-]", "-", model) or "model") + ".json"
+
+
 class ProbeJob:
     """
     One llmprobe run at a time.
@@ -66,7 +71,7 @@ class ProbeJob:
             return 503, {"error": f"llmprobe is not installed ({binp})"}
         out.mkdir(parents=True, exist_ok=True)
         argv = [binp, lp.get("url", "http://127.0.0.1:9081/v1"), "--model", model,
-                "--save", str(out / f"llmprobe-{model}.json")]
+                "--save", str(out / report_name(model))]
         self.model, self.lines = model, []
         self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                      text=True, bufsize=1, start_new_session=True)
@@ -489,11 +494,14 @@ class API:
         path = (query.get("path") or [""])[0]
         if not path:
             return 400, {"error": "path is required"}
-        if not Path(path).is_file():
+        src = self.source_path(path)
+        if src is None:
+            return 400, {"error": "path is outside the configured sources"}
+        if not src.is_file():
             return 404, {"error": f"{path} does not exist"}
         try:
             out = subprocess.run(
-                [sys.executable, "-m", "tools.artifact.inspect", path, "--json"],
+                [sys.executable, "-m", "tools.artifact.inspect", str(src), "--json"],
                 capture_output=True, text=True, timeout=60,
                 cwd=str(HERE.parent.parent))
         except (OSError, subprocess.SubprocessError) as err:
@@ -887,6 +895,24 @@ class API:
         # dedupe preserving order
         return list(dict.fromkeys(roots))
 
+    def source_path(self, path: str) -> Path | None:
+        """
+        A conversion source, or None when it falls outside the configured roots.
+
+        The path comes from the query string, so without this the two convert
+        endpoints would hand back any file the panel's user can read.
+        """
+        p = Path(path).expanduser()
+        try:
+            p = p.resolve()
+        except OSError:
+            return None
+        for root in self.convert_roots():
+            r = Path(root).resolve()
+            if p == r or r in p.parents:
+                return p
+        return None
+
     def convert_files(self) -> dict:
         """
         The .ninfer artifacts and (GGUF/safetensors) sources available.
@@ -1233,7 +1259,9 @@ class API:
         recipe (or 'unknown recipe'), the local base, the available sources
         (gguf/dflash2/vision/imatrix), components and template.
         """
-        p = Path(path)
+        p = self.source_path(path)
+        if p is None:
+            return {"known": False, "error": "path is outside the configured sources"}
         if not p.exists():
             return {"known": False, "error": f"{path} does not exist"}
         if p.is_file() and p.suffix == ".gguf":
