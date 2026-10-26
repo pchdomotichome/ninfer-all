@@ -10,7 +10,7 @@ import tempfile
 import threading
 from pathlib import Path
 
-from server import API, ProbeJob, report_name
+from server import API, BadField, Handler, ProbeJob, int_field, report_name
 
 
 class Roots:
@@ -69,6 +69,25 @@ def test_only_one_probe_starts_when_requests_arrive_together():
         assert sorted(got) == [200] + [409] * 7, got
         job.proc.kill()
         job.proc.wait()
+
+
+def test_a_non_numeric_field_answers_400():
+    """Bare int() on a query used to raise out of the handler: no status, dead connection."""
+    assert int_field("12", 0) == 12
+    assert int_field(None, 30) == 30 and int_field("", 30) == 30
+    for bad in ("abc", "1.5x", "  "):
+        try:
+            int_field(bad, 0)
+        except BadField:
+            continue
+        raise AssertionError(f"int_field({bad!r}) did not raise")
+
+    sent = []
+    handler = object.__new__(Handler)
+    handler._json = lambda payload, code=200: sent.append((code, payload))
+    handler._route_get = lambda: int_field("abc", 30)
+    handler.do_GET()
+    assert sent[0][0] == 400, sent
 
 
 if __name__ == "__main__":

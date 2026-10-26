@@ -38,6 +38,25 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
         ".css": "text/css; charset=utf-8", ".json": "application/json"}
 
 
+class BadField(ValueError):
+    """A number the client sent that cannot be read. The route answers 400."""
+
+
+def int_field(value, default: int) -> int:
+    """
+    An integer out of a query or a body, with the default when it is absent.
+
+    Bare int() on client input raises out of the handler and the connection dies
+    without a status line; this raises BadField, which the routes answer with 400.
+    """
+    if value is None or value == "":
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise BadField(f"expected a number, got {value!r}") from None
+
+
 def report_name(model: str) -> str:
     """The llmprobe report for a model: the router's name, minus anything path-like."""
     return "llmprobe-" + (re.sub(r"[^A-Za-z0-9_.-]", "-", model) or "model") + ".json"
@@ -1101,7 +1120,7 @@ class API:
         The download goes to inbox/ -- ephemeral staging, not to the HF cache.
         """
         model, files = body.get("model", ""), body.get("files", [])
-        total = int(body.get("total", 0) or 0)
+        total = int_field(body.get("total"), 0)
         if not model or not isinstance(files, list) or not files:
             return 400, {"error": "model and files are required"}
         dest = self.hf_inbox(model)
@@ -1644,7 +1663,7 @@ class API:
             lines = path.read_text(errors="replace").splitlines()
         except OSError as err:
             return {"ok": False, "error": str(err)}
-        n = int((query.get("n") or ["30"])[0])
+        n = int_field((query.get("n") or ["30"])[0], 30)
         rows = []
         for line in lines:
             try:
@@ -1844,8 +1863,8 @@ class API:
         # Pagination after filtering and sorting: otherwise page 2 repeats runs when the
         # order changes between two requests.
         total = len(rows)
-        size = int((query.get("size") or ["50"])[0])
-        page = max(int((query.get("page") or ["1"])[0]), 1)
+        size = int_field((query.get("size") or ["50"])[0], 50)
+        page = max(int_field((query.get("page") or ["1"])[0], 1), 1)
         if size > 0:
             start = (page - 1) * size
             rows = rows[start:start + size]
@@ -1905,9 +1924,9 @@ class API:
         except ValueError as err:
             return 400, {"error": str(err)}
         spec = bench.RunSpec(
-            profile, dataset, int(body.get("concurrency", 1)), model,
-            requests=int(body.get("requests", 50)),
-            output_tokens=int(body.get("output_tokens", 512)),
+            profile, dataset, int_field(body.get("concurrency"), 1), model,
+            requests=int_field(body.get("requests"), 50),
+            output_tokens=int_field(body.get("output_tokens"), 512),
             url=body.get("url", ""),
             extra=list(body.get("flag", [])),
             tokenizer=tokenizer,
@@ -1980,6 +1999,12 @@ class Handler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self):
+        try:
+            self._route_get()
+        except BadField as err:
+            self._json({"error": str(err)}, 400)
+
+    def _route_get(self):
         parsed = urllib.parse.urlparse(self.path)
         path, query = parsed.path, urllib.parse.parse_qs(parsed.query)
         if path in ("/", "/index.html"):
@@ -2046,6 +2071,12 @@ class Handler(BaseHTTPRequestHandler):
         self._json({"error": "unknown path"}, 404)
 
     def do_POST(self):
+        try:
+            self._route_post()
+        except BadField as err:
+            self._json({"error": str(err)}, 400)
+
+    def _route_post(self):
         parsed = urllib.parse.urlparse(self.path)
         body = self._body()
         if parsed.path == "/api/bench/run":
