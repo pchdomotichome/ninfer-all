@@ -93,10 +93,10 @@ async function hfPick(encModel){
       const allLocal = fs.every(x=>hfLocal.has(x.path.split('/').pop()));
       return `<div style="display:flex;justify-content:space-between;align-items:center;gap:10px;padding:7px 12px;margin-bottom:5px;
         border:1px solid ${allLocal?'rgba(52,211,153,.35)':'var(--line-subtle)'};border-radius:var(--radius-sm);cursor:pointer"
-        data-model="${btoa(model)}"
-        data-quant="${btoa(q)}"
-        data-files="${btoa(JSON.stringify(fs.map(x=>x.path)))}"
-        data-first="${btoa(allLocal ? hfLocal.get(fs[0].path.split('/').pop())
+        data-model="${encodeURIComponent(model)}"
+        data-quant="${encodeURIComponent(q)}"
+        data-files="${encodeURIComponent(JSON.stringify(fs.map(x=>x.path)))}"
+        data-first="${encodeURIComponent(allLocal ? hfLocal.get(fs[0].path.split('/').pop())
                              : 'hf://' + model + ':' + fs[0].path)}"
         data-total="${total}" data-local="${allLocal?'1':'0'}" data-act="quant">
         <span style="font:12px var(--mono)">${esc(quantLabel(q))}
@@ -109,8 +109,8 @@ async function hfPick(encModel){
 }
 
 function hfPickRow(el){
-  const model = atob(el.dataset.model);
-  const val = atob(el.dataset.first);
+  const model = decodeURIComponent(el.dataset.model);
+  const val = decodeURIComponent(el.dataset.first);
   const label = val.split('/').pop();
   const sel = $('#c-sources');
   if (![...sel.options].some(o=>o.value===val)){
@@ -177,15 +177,15 @@ async function probeSource(src){
 
 async function hfDl(el){
   const row = el.closest('[data-model]');
-  const model = atob(row.dataset.model);
-  const files = JSON.parse(atob(row.dataset.files));
+  const model = decodeURIComponent(row.dataset.model);
+  const files = JSON.parse(decodeURIComponent(row.dataset.files));
   const total = +row.dataset.total;
   try{
     const r = await api('/api/convert/download', {method:'POST',
       headers:{'Content-Type':'application/json'},
       body:JSON.stringify({model, files, total})});
     if (r.error){ flash(r.error, true); return; }
-    state.download = {run_id:r.run_id, model, quant: atob(row.dataset.quant)};
+    state.download = {run_id:r.run_id, model, quant: decodeURIComponent(row.dataset.quant)};
     const badge = row.querySelector('.hfbadge');
     badge.innerHTML = '⬇ 0%';
     flash(`Downloading ${files.length} file(s) (${fmtSize(total)})…`);
@@ -201,7 +201,7 @@ async function pollDownload(){
   catch(e){ setTimeout(pollDownload, 1000); return; }
   if (st.error){ state.download = null; flash(st.error, true); return; }
   const row = [...document.querySelectorAll('#hf-results > div[data-quant]')]
-              .find(r=>atob(r.dataset.quant)===dl.quant);
+              .find(r=>decodeURIComponent(r.dataset.quant)===dl.quant);
   const badge = row?.querySelector('.hfbadge');
   if (badge && st.status==='running') badge.innerHTML = `⬇ ${st.pct}%`;
   if (st.status==='running'){
@@ -222,7 +222,7 @@ async function pollDownload(){
   if (dl.model){
     await hfPick(dl.model);
     const rows = [...document.querySelectorAll('#hf-results > div[data-quant]')];
-    const target = rows.find(r=>atob(r.dataset.quant)===dl.quant)
+    const target = rows.find(r=>decodeURIComponent(r.dataset.quant)===dl.quant)
                 || rows.find(r=>r.dataset.local==='1');
     if (target) hfPickRow(target);
   }
