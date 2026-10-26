@@ -269,7 +269,7 @@ class Baselines:
         self.path = path
         self.lock = threading.Lock()
         self.rates: dict = {}          # model -> [tok/s]
-        self.last: tuple | None = None  # (tokens, t) del muestreo anterior
+        self.last: tuple | None = None  # (tokens, t, model) del muestreo anterior
         self.streak = 0
         self.slow_streak = 0
         self.alerts: list[dict] = []
@@ -370,8 +370,10 @@ class Baselines:
             return
 
         prev = self.last
-        self.last = (tokens, now)
-        if not prev:
+        self.last = (tokens, now, model)
+        if not prev or prev[2] != model:
+            # The counters belong to the model that answered: across a switch the delta
+            # is one model's tokens over the other model's elapsed time.
             return
         dtok, dt = tokens - prev[0], now - prev[1]
         # Only while requests are in flight: at rest the rate is zero by definition and

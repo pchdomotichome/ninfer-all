@@ -95,7 +95,7 @@ def main() -> int:
 
     # --- 5. reposo no muestrea ----------------------------------------------
     b4 = Baselines(tmp())
-    b4.last = (1000, 0.0)
+    b4.last = (1000, 0.0, "m1")
     b4.feed(sample(1100, running=0), now=2.0)
     check("m1" not in b4.rates, "en reposo no debe tomar muestras")
 
@@ -128,6 +128,15 @@ def main() -> int:
               f"debe guardar 20 muestras, guardo {len(saved['models'].get('m1', []))}")
         b7 = Baselines(p)
         check(len(b7.rates.get("m1", [])) == 20, "debe recuperar las muestras al reiniciar")
+
+    # --- 9. cambiar de modelo no cruza la tasa -------------------------------
+    b8 = Baselines(tmp())
+    b8.feed(sample(1000, model="a"), now=0.0)
+    b8.feed(sample(3000, model="b"), now=2.0)      # salto del contador al cambiar
+    check(not b8.rates, f"el cambio de modelo no debe muestrear: {b8.rates}")
+    b8.feed(sample(3100, model="b"), now=4.0)
+    check(b8.rates.get("b") == [50.0], f"b debe dar 50 tok/s: {b8.rates}")
+    check("a" not in b8.rates, "los tokens de b no pueden quedar en a")
 
     for f in fails:
         print("FAIL:", f)
