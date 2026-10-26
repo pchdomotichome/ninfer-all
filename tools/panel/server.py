@@ -2029,6 +2029,17 @@ class API:
         if dataset not in allowed:
             return 400, {"error": f"{dataset} is not a dataset of the {profile} profile "
                                   f"(it has: {', '.join(allowed) or 'none'})"}
+        # The form has min/max, a hand-made body has none: an unbounded concurrency
+        # melts the engine, and a huge request count keeps a run going for hours.
+        numbers: dict[str, int] = {}
+        for name, low, high, default in (("concurrency", 1, 32, 1),
+                                         ("requests", 1, 100000, 50),
+                                         ("output_tokens", 1, 131072, 512)):
+            value = int_field(body.get(name), default)
+            if not low <= value <= high:
+                return 400, {"error": f"{name} must be between {low} and {high}, "
+                                      f"got {value}"}
+            numbers[name] = value
         probe = bench.RunSpec(profile, dataset, 1, "", url=body.get("url", ""))
         server = probe.capture_server(self.cfg)
         # The model name is the server's to decide, not the panel's: ask it with
@@ -2043,9 +2054,9 @@ class API:
         except ValueError as err:
             return 400, {"error": str(err)}
         spec = bench.RunSpec(
-            profile, dataset, int_field(body.get("concurrency"), 1), model,
-            requests=int_field(body.get("requests"), 50),
-            output_tokens=int_field(body.get("output_tokens"), 512),
+            profile, dataset, numbers["concurrency"], model,
+            requests=numbers["requests"],
+            output_tokens=numbers["output_tokens"],
             url=body.get("url", ""),
             extra=list(body.get("flag", [])),
             tokenizer=tokenizer,
