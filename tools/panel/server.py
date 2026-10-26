@@ -65,6 +65,19 @@ class BodyTooLarge(Exception):
     """The request body is over the panel's cap. The route answers 413."""
 
 
+def atomic_write(path: Path, text: str) -> None:
+    """
+    Replace a file in one step.
+
+    A crash or a full disk halfway through used to leave half a JSON or half a
+    preset behind. The temp sits beside the target so the rename stays on the same
+    filesystem, and it is hidden so no glob picks it up.
+    """
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(text)
+    os.replace(tmp, path)
+
+
 def report_name(model: str) -> str:
     """The llmprobe report for a model: the router's name, minus anything path-like."""
     return "llmprobe-" + (re.sub(r"[^A-Za-z0-9_.-]", "-", model) or "model") + ".json"
@@ -207,7 +220,7 @@ class Baselines:
                        "models": {k: v[-self.WINDOW:] for k, v in self.rates.items()}}
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps(payload))
+            atomic_write(self.path, json.dumps(payload))
         except OSError:
             pass
 
@@ -1542,7 +1555,7 @@ class API:
             if chunks and any(ln.strip() for ln in chunks[-1][1]):
                 chunks[-1][1].append("")
             chunks.append((model_id, block))
-        path.write_text(self._join_preset(chunks))
+        atomic_write(path, self._join_preset(chunks))
 
     def router_set_alias(self, model_id: str, alias: str) -> tuple:
         if not model_id:
@@ -1600,7 +1613,7 @@ class API:
         kept = [c for c in chunks if c[0] != model_id]
         if len(kept) == len(chunks):
             return 404, {"error": f"{model_id} is not in the preset"}
-        preset_path.write_text(self._join_preset(kept))
+        atomic_write(preset_path, self._join_preset(kept))
         removed_link = False
         if body.get("delete_link"):
             link = models_dir / f"{model_id}.ninfer"

@@ -15,8 +15,8 @@ from pathlib import Path
 
 import bench
 
-from server import (API, MAX_BODY, BadField, Handler, ProbeJob, int_field,
-                    report_name)
+from server import (API, MAX_BODY, BadField, Handler, ProbeJob, atomic_write,
+                    int_field, report_name)
 
 
 class Roots:
@@ -157,6 +157,34 @@ def test_the_run_is_marked_stopped_before_the_process_is_killed():
                           stop=lambda: seen.append(api.jobs["r"]["status"]))}}
     assert api.stop({"run_id": "r"}) == (200, {"run_id": "r", "status": "stopped"})
     assert seen == ["stopped"], seen
+
+
+def test_a_failed_write_leaves_the_old_file_whole():
+    """Half a preset or half a JSON was reachable: the panel wrote in place."""
+    import server
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "state.json"
+        atomic_write(path, '{"a": 1}')
+        assert path.read_text() == '{"a": 1}'
+        assert sorted(p.name for p in Path(tmp).iterdir()) == ["state.json"]
+
+        real = server.os.replace
+
+        def boom(*_a, **_kw):
+            raise OSError("no space left on device")
+
+        server.os.replace = boom
+        try:
+            try:
+                atomic_write(path, '{"a": 2, "trunc')
+            except OSError:
+                pass
+            else:
+                raise AssertionError("the failed write did not raise")
+        finally:
+            server.os.replace = real
+        assert path.read_text() == '{"a": 1}'
 
 
 if __name__ == "__main__":
