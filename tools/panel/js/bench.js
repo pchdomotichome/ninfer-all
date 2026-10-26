@@ -340,12 +340,16 @@ export async function load(){
     ? `${d.total} runs` : `${d.runs.length} de ${d.total}`;
   renderHead(); renderRows(); renderPager(d);
 }
+const filterHtml = {};      // what each filter currently shows
 function fillFilter(sel, key, get){
   const el=$(sel), cur=el.value;
   const vals=[...new Set(state.runs.map(get).filter(Boolean))].sort();
-  el.innerHTML = '<option value="">'+({profile:'all',engine:'any engine',
+  const html = '<option value="">'+({profile:'all',engine:'any engine',
     spec:'cualquier spec',dataset:'cualquier dataset'}[key])+'</option>'+
     vals.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('');
+  // Rebuilding an open <select> closes it, so the 5 s poll shut a dropdown the user
+  // was using: only touch it when the list itself changed.
+  if (filterHtml[sel] !== html){ filterHtml[sel] = html; el.innerHTML = html; }
   el.value = cur;
 }
 
