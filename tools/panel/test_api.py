@@ -346,6 +346,21 @@ def test_the_model_name_is_quoted_in_the_control_url():
     assert seen == ["http://127.0.0.1:9081/v1/models/org%2Fmodel%20x/suspend"], seen
 
 
+def test_a_dataset_that_is_not_the_profile_s_is_refused():
+    """The form offers only the profile's datasets; a hand-made body could ask for any."""
+    api = object.__new__(API)
+    api.cfg = {"benchmarks": [{"id": "spec", "label": "Spec",
+                               "datasets": ["spec_al_gsm8k", "spec_al_math500"]}]}
+    api.config = lambda: {"aiperf": {"ready": True, "why": ""}}
+
+    code, payload = api.start({"profile": "nope", "dataset": "spec_al_gsm8k"})
+    assert code == 400 and "unknown profile" in payload["error"], payload
+
+    code, payload = api.start({"profile": "spec", "dataset": "sharegpt"})
+    assert code == 400 and "sharegpt" in payload["error"], payload
+    assert "spec_al_gsm8k" in payload["error"], payload      # says what it does take
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

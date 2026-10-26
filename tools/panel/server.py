@@ -2020,9 +2020,15 @@ class API:
         dataset = body.get("dataset")
         if not profile or not dataset:
             return 400, {"error": "profile and dataset are required"}
-        known = {b["id"] for b in self.cfg.get("benchmarks", [])}
-        if profile not in known:
+        profiles = {b["id"]: b for b in self.cfg.get("benchmarks", [])}
+        if profile not in profiles:
             return 400, {"error": f"unknown profile: {profile}"}
+        # The form only offers the profile's own datasets; a hand-made body could ask
+        # for any, and the mix produces a run that cannot be compared with the rest.
+        allowed = profiles[profile].get("datasets", [])
+        if dataset not in allowed:
+            return 400, {"error": f"{dataset} is not a dataset of the {profile} profile "
+                                  f"(it has: {', '.join(allowed) or 'none'})"}
         probe = bench.RunSpec(profile, dataset, 1, "", url=body.get("url", ""))
         server = probe.capture_server(self.cfg)
         # The model name is the server's to decide, not the panel's: ask it with
