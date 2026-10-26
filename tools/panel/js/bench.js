@@ -401,7 +401,8 @@ export function connect(){
       if (state.job?.run_id===m.run_id){
         state.job=null; renderLive(null);
         if (m.ok){
-          flash(`Corrida <code>${m.run_id}</code> registrada — ${num(m.run.out_tps_avg,1)} tok/s,
+          // flash() escapes what it shows, so no markup here: <code> arrived literal.
+          flash(`Corrida ${m.run_id} registrada — ${num(m.run.out_tps_avg,1)} tok/s,
             ${num(m.run.spec_decode_acceptance_length,2)} acceptance.`);
         } else {
           $('#banner').innerHTML = `<div class="err"><b>La run
