@@ -145,6 +145,8 @@ class Jobs:
     connections reading at once.
     """
 
+    MAX = 50        # finished jobs kept: a panel that runs for a week cannot keep them all
+
     def __init__(self):
         self._runs: dict[str, dict] = {}
         self._lock = threading.Lock()
@@ -152,6 +154,14 @@ class Jobs:
     def add(self, run_id: str, state: dict):
         with self._lock:
             self._runs[run_id] = state
+            # Oldest first (dicts keep insertion order) and never a running one:
+            # the SSE feed and Stop both look jobs up here.
+            while len(self._runs) > self.MAX:
+                finished = next((k for k, v in self._runs.items()
+                                 if v.get("status") != "running"), None)
+                if finished is None:
+                    break
+                del self._runs[finished]
 
     def get(self, run_id: str) -> dict | None:
         with self._lock:

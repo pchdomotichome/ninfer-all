@@ -16,7 +16,7 @@ from pathlib import Path
 
 import bench
 
-from server import (API, MAX_BODY, BadField, Handler, ProbeJob, atomic_write,
+from server import (API, MAX_BODY, BadField, Handler, Jobs, ProbeJob, atomic_write,
                     int_field, report_name)
 
 
@@ -201,6 +201,21 @@ def test_an_unexpected_error_answers_500_and_leaves_a_trace():
     assert handler.sent[0][0] == 500, handler.sent
     assert handler.sent[0][1]["error"].startswith("ZeroDivisionError"), handler.sent
     assert "ZeroDivisionError" in log.getvalue()
+
+
+def test_jobs_are_pruned_but_a_running_one_stays():
+    """Nothing removed them: the dict and every snapshot() grew with each run."""
+    jobs = Jobs()
+    for i in range(Jobs.MAX + 10):
+        jobs.add(f"old-{i}", {"status": "done"})
+    assert len(jobs.snapshot()) == Jobs.MAX
+    assert jobs.get(f"old-{Jobs.MAX + 9}") is not None      # the newest survive
+    assert jobs.get("old-0") is None
+
+    jobs.add("live", {"status": "running"})
+    for i in range(Jobs.MAX + 10):
+        jobs.add(f"new-{i}", {"status": "failed"})
+    assert jobs.get("live") is not None, "a running job was pruned"
 
 
 if __name__ == "__main__":
