@@ -7,9 +7,10 @@ or a body is untrusted: it must never pick which file gets read or written.
 """
 
 import tempfile
+import threading
 from pathlib import Path
 
-from server import API, report_name
+from server import API, ProbeJob, report_name
 
 
 class Roots:
@@ -43,6 +44,31 @@ def test_probe_reports_stay_inside_the_probe_directory():
         name = report_name(bad)
         assert Path(name).name == name, name
         assert name.endswith(".json")
+
+
+def test_only_one_probe_starts_when_requests_arrive_together():
+    """Two POSTs at the same instant used to both pass the 'is it idle?' check and leave
+    one llmprobe running with nothing tracking it."""
+    with tempfile.TemporaryDirectory() as tmp:
+        binp = Path(tmp) / "probe"
+        binp.write_text("#!/bin/sh\nsleep 30\n")
+        binp.chmod(0o755)
+        job = ProbeJob()
+        cfg = {"llmprobe": {"bin": str(binp), "dir": tmp}}
+        got, gate = [], threading.Barrier(8)
+
+        def go():
+            gate.wait()
+            got.append(job.start(cfg, "m")[0])
+
+        threads = [threading.Thread(target=go) for _ in range(8)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert sorted(got) == [200] + [409] * 7, got
+        job.proc.kill()
+        job.proc.wait()
 
 
 if __name__ == "__main__":

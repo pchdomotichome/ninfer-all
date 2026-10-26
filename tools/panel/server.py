@@ -63,8 +63,6 @@ class ProbeJob:
         return self.proc is not None and self.proc.poll() is None
 
     def start(self, cfg: dict, model: str) -> tuple[int, dict]:
-        if self.running():
-            return 409, {"error": f"a probe is already running: {self.model}"}
         lp = cfg.get("llmprobe") or {}
         binp, out = lp.get("bin", ""), Path(lp.get("dir", ""))
         if not binp or not Path(binp).is_file():
@@ -72,10 +70,15 @@ class ProbeJob:
         out.mkdir(parents=True, exist_ok=True)
         argv = [binp, lp.get("url", "http://127.0.0.1:9081/v1"), "--model", model,
                 "--save", str(out / report_name(model))]
-        self.model, self.lines = model, []
-        self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     text=True, bufsize=1, start_new_session=True)
-        self._thread = threading.Thread(target=self._pump, daemon=True)
+        # The check and the spawn are one step: two requests arriving together
+        # must not both see an idle probe and leave one process orphaned.
+        with self._lock:
+            if self.running():
+                return 409, {"error": f"a probe is already running: {self.model}"}
+            self.model, self.lines = model, []
+            self.proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                         text=True, bufsize=1, start_new_session=True)
+            self._thread = threading.Thread(target=self._pump, daemon=True)
         self._thread.start()
         return 200, {"model": model}
 
