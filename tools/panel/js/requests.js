@@ -19,7 +19,7 @@ const REQ_COLS = [
   {k:'finish', t:'finish', more:true, l:true},
   {k:'draft_window', t:'draft win', more:true, d:0},
   {k:'accepted_tokens', t:'accepted', more:true, d:0},
-  {k:'drafted_tokens', t:'drafteados', more:true, d:0},
+  {k:'drafted_tokens', t:'drafted', more:true, d:0},
 ];
 let reqMore = false;
 

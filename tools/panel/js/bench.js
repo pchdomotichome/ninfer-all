@@ -36,7 +36,7 @@ function updateCompareBtn(){
   const btn = $('#btn-compare');
   if (!btn) return;
   const count = state.selected.size;
-  btn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/></svg> Comparar (${count}/2)`;
+  btn.innerHTML = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/></svg> Compare (${count}/2)`;
   btn.disabled = count !== 2;
   btn.classList.toggle('primary', count === 2);
 }
@@ -62,7 +62,7 @@ export function showCompareModal(){
     { label: 'Concurrency', a: rA.concurrency, b: rB.concurrency, type: 'num', d: 0 },
     { label: 'Throughput (gen tok/s)', a: rA.out_tps_avg, b: rB.out_tps_avg, type: 'num', higher_is_better: true },
     { label: 'Prefill (tok/s)', a: rA.prefill_tps, b: rB.prefill_tps, type: 'num', higher_is_better: true },
-    { label: 'Latencia p95 (ms)', a: rA.latency_p95, b: rB.latency_p95, type: 'num', higher_is_better: false },
+    { label: 'p95 latency (ms)', a: rA.latency_p95, b: rB.latency_p95, type: 'num', higher_is_better: false },
     { label: 'TTFT (ms)', a: rA.ttft_avg, b: rB.ttft_avg, type: 'num', higher_is_better: false },
     { label: 'Acceptance Length', a: rA.spec_decode_acceptance_length, b: rB.spec_decode_acceptance_length, type: 'num', higher_is_better: true, d: 2 },
     { label: 'Draft Acceptance Rate', a: rA.spec_decode_draft_acceptance_rate != null ? rA.spec_decode_draft_acceptance_rate + '%' : null, b: rB.spec_decode_draft_acceptance_rate != null ? rB.spec_decode_draft_acceptance_rate + '%' : null, type: 'str' }
@@ -293,7 +293,7 @@ function detailRow(r){
       <dt>ninfer git</dt><dd>${esc(r.ninfer_git||'—')}</dd>
     </dl></div>
     <div class="dgroup" style="grid-column:1/-1"><h4>AIPerf command</h4>
-      <pre>${esc(r.aiperf_cmd||'(no guardado)')}</pre></div>
+      <pre>${esc(r.aiperf_cmd||'(not saved)')}</pre></div>
   </div></td></tr>`;
 }
 
@@ -346,7 +346,7 @@ function fillFilter(sel, key, get){
   const el=$(sel), cur=el.value;
   const vals=[...new Set(state.runs.map(get).filter(Boolean))].sort();
   const html = '<option value="">'+({profile:'all',engine:'any engine',
-    spec:'cualquier spec',dataset:'cualquier dataset'}[key])+'</option>'+
+    spec:'any spec',dataset:'any dataset'}[key])+'</option>'+
     vals.map(v=>`<option value="${esc(v)}">${esc(v)}</option>`).join('');
   // Rebuilding an open <select> closes it, so the 5 s poll shut a dropdown the user
   // was using: only touch it when the list itself changed.
@@ -403,7 +403,7 @@ export function connect(){
         state.job=null; renderLive(null);
         if (m.ok){
           // flash() escapes what it shows, so no markup here: <code> arrived literal.
-          flash(`Corrida ${m.run_id} registrada — ${num(m.run.out_tps_avg,1)} tok/s,
+          flash(`Run ${m.run_id} registered — ${num(m.run.out_tps_avg,1)} tok/s,
             ${num(m.run.spec_decode_acceptance_length,2)} acceptance.`);
         } else {
           $('#banner').innerHTML = `<div class="err"><b>La run

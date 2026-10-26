@@ -34,7 +34,9 @@ SPANISH = re.compile(
     r"concurrencia|correr|errores|seg|objetivo|promedio|protocolo|tensores|"
     r"verificado|promedio|descargados|encolado|admitidos|liberar|sobrevive|"
     r"ultima|ultimo|primera|queda|haber|puede|deben|vamos|estara|estar|"
-    r"muy|debajo|norma|lento|sospechosamente|lentitud|disponible|registro|alertas|suspendido|vive)\b", re.I)
+    r"muy|debajo|norma|lento|sospechosamente|lentitud|disponible|registro|alertas|suspendido|vive|"
+    r"cualquier|comparar|latencia|drafteados|archivo|archivos|descarga|buscando|guardado|"
+    r"terminada|registrada|corrida)\b", re.I)
 
 ACCENTS = re.compile(r"[áéíóúñÁÉÍÓÚ¿¡]")
 

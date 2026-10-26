@@ -50,7 +50,7 @@ export function hfClose(){ hideModal($('#modal-hf')); }
 
 export async function hfSearch(q){
   const box = $('#hf-results');
-  $('#hf-status').textContent = 'buscando…';
+  $('#hf-status').textContent = 'searching…';
   let r;
   try{ r = await api('/api/convert/search?q=' + encodeURIComponent(q)); }
   catch(e){ $('#hf-status').textContent = e.message; return; }
@@ -100,7 +100,7 @@ async function hfPick(encModel){
                              : 'hf://' + model + ':' + fs[0].path)}"
         data-total="${total}" data-local="${allLocal?'1':'0'}" data-act="quant">
         <span style="font:12px var(--mono)">${esc(quantLabel(q))}
-          <span style="font:10.5px var(--mono);color:var(--dim)">${fs.length>1?fs.length+' archivos · ':''}${fmtSize(total)}</span></span>
+          <span style="font:10.5px var(--mono);color:var(--dim)">${fs.length>1?fs.length+' files · ':''}${fmtSize(total)}</span></span>
         <span style="display:flex;gap:8px;align-items:center;font:11px var(--mono)">
           <span class="hfbadge" style="color:${allLocal?'var(--green)':'var(--dim)'}">${allLocal?'✓ local':'🔗 HF'}</span>
           ${allLocal?'':'<button data-act="dl" style="padding:3px 8px" title="Download to inbox">⬇</button>'}
@@ -218,7 +218,7 @@ async function pollDownload(){
   }
   // done
   for (const p of st.files){ hfLocal.set(p.split('/').pop(), p); }
-  flash(`Descarga terminada — ${st.files.length} archivo(s) en ${st.dest.split('/').slice(-2).join('/')}.`);
+  flash(`Download finished — ${st.files.length} file(s) in ${st.dest.split('/').slice(-2).join('/')}.`);
   if (dl.model){
     await hfPick(dl.model);
     const rows = [...document.querySelectorAll('#hf-results > div[data-quant]')];
