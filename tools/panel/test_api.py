@@ -16,8 +16,8 @@ from pathlib import Path
 
 import bench
 
-from server import (API, MAX_BODY, BadField, Handler, Jobs, ProbeJob, atomic_write,
-                    int_field, report_name)
+from server import (API, MAX_BODY, MAX_STREAMS, BadField, Handler, Jobs, ProbeJob,
+                    atomic_write, int_field, report_name)
 
 
 class Roots:
@@ -216,6 +216,17 @@ def test_jobs_are_pruned_but_a_running_one_stays():
     for i in range(Jobs.MAX + 10):
         jobs.add(f"new-{i}", {"status": "failed"})
     assert jobs.get("live") is not None, "a running job was pruned"
+
+
+def test_the_event_streams_are_capped():
+    """Each stream holds a thread and a queue; nothing limited how many a tab could open."""
+    api = object.__new__(API)
+    api.hub = []
+    api.hub_lock = threading.Lock()
+    assert all(api.subscribe(lambda e: None) for _ in range(MAX_STREAMS))
+    assert api.subscribe(lambda e: None) is False
+    api.unsubscribe(api.hub[0])
+    assert api.subscribe(lambda e: None) is True
 
 
 if __name__ == "__main__":

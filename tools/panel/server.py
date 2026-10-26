@@ -21,6 +21,7 @@ import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections import deque
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -41,6 +42,10 @@ MIME = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=ut
 # The panel's own requests are a few KB of JSON. Anything near this is a mistake
 # or an attempt to make the process hold a large body in memory.
 MAX_BODY = 1 << 20
+
+# Live event streams: one per open tab, each holding a thread and a queue.
+MAX_STREAMS = 20
+SSE_QUEUE = 100
 
 
 class BadField(ValueError):
@@ -388,9 +393,13 @@ class API:
                 except Exception:
                     self.hub.remove(push)
 
-    def subscribe(self, push: callable):
+    def subscribe(self, push: callable) -> bool:
+        """Register an event stream. False when there are already too many open."""
         with self.hub_lock:
+            if len(self.hub) >= MAX_STREAMS:
+                return False
             self.hub.append(push)
+            return True
 
     def unsubscribe(self, push: callable):
         with self.hub_lock:
@@ -2204,19 +2213,24 @@ class Handler(BaseHTTPRequestHandler):
 
     def _sse(self):
         """Progress of the live runs. One stream per client."""
-        self.send_response(200)
-        self.send_header("Content-Type", "text/event-stream")
-        self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
-        self.end_headers()
-        queue: list = []
+        # One event per read, and a client that stopped reading loses the oldest:
+        # a list here grew without bound behind a browser tab nobody looks at.
+        queue: deque = deque(maxlen=SSE_QUEUE)
         wake = threading.Event()
 
         def push(event):
             queue.append(event)
             wake.set()
 
-        self.api.subscribe(push)
+        # Subscribe before the headers: past this point the status line is gone and
+        # a refusal could only be a second response on the same socket.
+        if not self.api.subscribe(push):
+            return self._json({"error": "too many event streams open; close a tab"}, 503)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
         try:
             for state in self.api.jobs.snapshot():
                 # Only Runner jobs emit progress here; the convert and download ones publish
@@ -2228,7 +2242,7 @@ class Handler(BaseHTTPRequestHandler):
                 wake.wait(timeout=5.0)
                 wake.clear()
                 while queue:
-                    self._emit(queue.pop(0))
+                    self._emit(queue.popleft())
                 self._emit({"type": "ping"})
         except (BrokenPipeError, ConnectionResetError):
             pass
