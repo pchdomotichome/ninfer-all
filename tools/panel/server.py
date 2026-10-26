@@ -10,9 +10,11 @@ ingested when they finish.
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -69,6 +71,21 @@ def int_field(value, default: int) -> int:
 
 class BodyTooLarge(Exception):
     """The request body is over the panel's cap. The route answers 413."""
+
+
+def kill_group(proc: subprocess.Popen | None) -> None:
+    """
+    SIGKILL the process's group, and say nothing when it is already gone.
+
+    Every child the panel starts is a session leader (start_new_session=True), so the
+    group is what has to go: killing the pid alone leaves AIPerf's workers behind.
+    """
+    if not proc or proc.poll() is not None:
+        return
+    try:
+        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
 
 
 def atomic_write(path: Path, text: str) -> None:
@@ -436,6 +453,14 @@ class API:
         self.baselines = Baselines(Path(cfg["panel"].get("state_file") or
                                         (HERE / "panel-state.json")))
         self.baselines.start(cfg["ninfer"]["url"])
+
+    def shutdown(self):
+        """Kill what this panel started: a probe or a conversion must not outlive it."""
+        for state in self.jobs.snapshot():
+            if state.get("status") == "running":
+                kill_group(state.get("proc") or (state.get("runner").proc
+                                                 if state.get("runner") else None))
+        kill_group(self.probe.proc)
 
     # ---------------------------------------------------------------- notices
     def publish(self, event: dict):
@@ -2321,6 +2346,10 @@ def main() -> int:
     print(f"panel ninfer   http://{host}:{port}")
     print(f"AIPerf         {'ready' if ready else 'NOT AVAILABLE — ' + why}")
     print(f"registry       {cfg['aiperf']['registry']}")
+    # KillMode=mixed: systemd only signals this process, so the children are ours to
+    # end. SIGINT already unwinds into atexit; SIGTERM is what systemd sends.
+    atexit.register(api.shutdown)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
     ThreadingHTTPServer((host, port), Handler).serve_forever()
     return 0
 

@@ -8,6 +8,7 @@ or a body is untrusted: it must never pick which file gets read or written.
 
 import contextlib
 import io
+import signal
 import subprocess
 import tempfile
 import threading
@@ -295,6 +296,29 @@ def test_the_log_tail_reads_only_what_was_appended():
 
         log.write_text('{"event":"throughput","i":9}\n')      # truncated in place
         assert [e["i"] for e in tail.events(log)] == [9], "shrank and did not restart"
+
+
+def test_shutdown_kills_the_children_it_started():
+    """KillMode=mixed signals only the panel: a probe or a conversion would outlive it."""
+    probe = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    convert = subprocess.Popen(["sleep", "30"], start_new_session=True)
+    api = object.__new__(API)
+    api.jobs = Jobs()
+    api.jobs.add("c", {"status": "running", "proc": convert})
+    api.probe = types.SimpleNamespace(proc=probe)
+    api.shutdown()
+    assert probe.wait(timeout=5) == -signal.SIGKILL
+    assert convert.wait(timeout=5) == -signal.SIGKILL
+
+
+def test_shutdown_leaves_a_finished_job_alone():
+    proc = subprocess.Popen(["true"])
+    proc.wait()
+    api = object.__new__(API)
+    api.jobs = Jobs()
+    api.jobs.add("d", {"status": "done", "proc": proc})
+    api.probe = types.SimpleNamespace(proc=None)
+    api.shutdown()
 
 
 if __name__ == "__main__":
