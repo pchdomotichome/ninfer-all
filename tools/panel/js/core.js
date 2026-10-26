@@ -63,6 +63,39 @@ export function noteOffline(off){
   const el = $('#offline');
   if (el) el.hidden = !off;
 }
+
+// One modal open at a time. The markup carries role/aria; this adds what markup
+// cannot: Escape closes, Tab stays inside, and focus goes back where it came from.
+const modalReturn = new WeakMap();
+
+function modalFocusable(box){
+  return [...box.querySelectorAll('button,[href],input,select,textarea,[tabindex]:not([tabindex="-1"])')]
+    .filter(n => !n.disabled && n.getClientRects().length);
+}
+
+export function showModal(el, focusSel){
+  modalReturn.set(el, document.activeElement);
+  el.style.display = 'flex';
+  const first = (focusSel && el.querySelector(focusSel)) || modalFocusable(el)[0];
+  if (first) first.focus();
+  el.onkeydown = ev => {
+    if (ev.key === 'Escape'){ hideModal(el); return; }
+    if (ev.key !== 'Tab') return;
+    const f = modalFocusable(el);
+    if (!f.length) return;
+    const [head, tail] = [f[0], f[f.length - 1]];
+    if (ev.shiftKey && document.activeElement === head){ ev.preventDefault(); tail.focus(); }
+    else if (!ev.shiftKey && document.activeElement === tail){ ev.preventDefault(); head.focus(); }
+  };
+}
+
+export function hideModal(el){
+  el.style.display = 'none';
+  el.onkeydown = null;
+  const back = modalReturn.get(el);
+  if (back && back.isConnected) back.focus();
+  modalReturn.delete(el);
+}
 export function flash(msg, bad){
   $('#banner').innerHTML = `<div class="${bad?'err':'ok-msg'}">${esc(msg)}</div>`;
   setTimeout(()=>$('#banner').innerHTML='', 5000);

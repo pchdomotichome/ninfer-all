@@ -1,4 +1,4 @@
-import { $, state, esc, api, flash, refresh } from './core.js';
+import { $, state, esc, api, flash, refresh, showModal } from './core.js';
 
 export function modelArgs(m){
   const a = (m.status?.args)||[];
@@ -174,7 +174,7 @@ export function openModelCfg(m){
       change them, edit that file and <b>restart the router</b> — the catalog has
       no hot-reload.</div>
     </div>`;
-  $('#modal-cfg').style.display = 'flex';
+  showModal($('#modal-cfg'));
 }
 
 // Alerts and learned baselines. The backend samples on its own every 2 s

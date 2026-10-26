@@ -357,7 +357,8 @@
   </div>
 
   <!-- Run comparison modal -->
-  <div id="modal-compare" class="modal-backdrop" style="display:none">
+  <div id="modal-compare" class="modal-backdrop" style="display:none"
+       role="dialog" aria-modal="true" aria-label="Run comparator">
     <div class="modal-box">
       <div class="modal-head">
         <h3><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="2"><polyline points="16 3 21 3 21 8"/><line x1="4" y1="20" x2="21" y2="3"/></svg> Run comparator</h3>
@@ -368,7 +369,8 @@
   </div>
 
   <!-- Hugging Face search modal -->
-  <div id="modal-hf" class="modal-backdrop" style="display:none">
+  <div id="modal-hf" class="modal-backdrop" style="display:none"
+       role="dialog" aria-modal="true" aria-label="Models on Hugging Face">
     <div class="modal-box" style="width:640px;max-width:94vw">
       <div class="modal-head">
         <h3><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="2"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.5" y2="16.5"/></svg> Models on Hugging Face</h3>
@@ -386,7 +388,8 @@
   <!-- A model's config. It shows the router's REAL launch tree (status.args)
        rather than a form: those flags live in router-preset.ini and are edited by
        hand. A modal that pretended to save would be worse than this note. -->
-  <div id="modal-cfg" class="modal-backdrop" style="display:none">
+  <div id="modal-cfg" class="modal-backdrop" style="display:none"
+       role="dialog" aria-modal="true" aria-labelledby="modal-cfg-title">
     <div class="modal-box" style="width:660px;max-width:94vw">
       <div class="modal-head">
         <h3><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="var(--teal)" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.08a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.08a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.08a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg> <span id="modal-cfg-title">Model config</span></h3>

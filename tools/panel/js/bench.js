@@ -1,4 +1,5 @@
-import { $, state, esc, num, flat, specKey, api, flash, compPill } from './core.js';
+import { $, state, esc, num, flat, specKey, api, flash, compPill,
+         showModal } from './core.js';
 import { loadConvertFiles, syncDelCtl } from './convert.js';
 
 const COLS = [
@@ -106,7 +107,7 @@ export function showCompareModal(){
       <tbody>${tableRows}</tbody>
     </table>
   `;
-  $('#modal-compare').style.display = 'flex';
+  showModal($('#modal-compare'));
 }
 
 export function exportCsv(){

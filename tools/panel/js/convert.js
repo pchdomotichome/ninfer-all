@@ -1,4 +1,4 @@
-import { $, state, esc, num, api, flash } from './core.js';
+import { $, state, esc, num, api, flash, showModal, hideModal } from './core.js';
 
 // ---------------------------------------------------------------- convert
 export const fmtSize = n => n==null ? '—' : n>2**30 ? (n/2**30).toFixed(1)+' GiB'
@@ -41,12 +41,12 @@ export async function loadConvertFiles(){
 let hfTimer = null, hfLocal = new Map();
 
 export function hfOpen(){
-  $('#modal-hf').style.display = 'flex';
   $('#hf-results').innerHTML = '';
   $('#hf-status').textContent = '';
-  const inp = $('#hf-q'); inp.value = ''; inp.focus();
+  $('#hf-q').value = '';
+  showModal($('#modal-hf'), '#hf-q');
 }
-export function hfClose(){ $('#modal-hf').style.display = 'none'; }
+export function hfClose(){ hideModal($('#modal-hf')); }
 
 export async function hfSearch(q){
   const box = $('#hf-results');

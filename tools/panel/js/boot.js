@@ -1,4 +1,4 @@
-import { $, state, esc, num, api, flash } from './core.js';
+import { $, state, esc, num, api, flash, hideModal } from './core.js';
 import { loadConvertFiles, hfOpen, hfClose, hfSearch, inspectArtifact, runConvert, wireHfSearch } from './convert.js';
 import { initCharts, loadLive } from './live.js';
 import { loadRequests, toggleReqCols } from './requests.js';
@@ -85,15 +85,15 @@ async function boot(){
 
   $('#btn-compare').onclick = showCompareModal;
   $('#btn-export-csv').onclick = exportCsv;
-  $('#modal-compare-close').onclick = () => { $('#modal-compare').style.display = 'none'; };
-  $('#modal-compare').onclick = (e) => { if (e.target.id === 'modal-compare') $('#modal-compare').style.display = 'none'; };
+  $('#modal-compare-close').onclick = () => hideModal($('#modal-compare'));
+  $('#modal-compare').onclick = (e) => { if (e.target.id === 'modal-compare') hideModal($('#modal-compare')); };
   // Buscador HF
   $('#c-hf').onclick = hfOpen;
   $('#modal-hf-close').onclick = hfClose;
   $('#modal-hf').onclick = (e) => { if (e.target.id === 'modal-hf') hfClose(); };
   // Model config (read-only; see openModelCfg)
-  $('#modal-cfg-close').onclick = () => { $('#modal-cfg').style.display = 'none'; };
-  $('#modal-cfg').onclick = (e) => { if (e.target.id === 'modal-cfg') $('#modal-cfg').style.display = 'none'; };
+  $('#modal-cfg-close').onclick = () => hideModal($('#modal-cfg'));
+  $('#modal-cfg').onclick = (e) => { if (e.target.id === 'modal-cfg') hideModal($('#modal-cfg')); };
   wireHfSearch();
   wireProbe();
   wireRank();
