@@ -1,7 +1,7 @@
 
 
 export const $ = s => document.querySelector(s);
-export const state = { cfg:null, runs:[], open:new Set(), selected:new Set(), more:false, live:false, job:null,
+export const state = { cfg:null, runs:[], open:new Set(), selected:new Set(), more:false, job:null,
                  page:1, size:10, total:0, convert:null, download:null, probe:null, win:'5m', hist:[],
                  histLoaded:false, series:{counters:{}, up:{}}, charts:{}, reqs:[], ctlLive:null,
                  alerts:null, alertsSig:'', recipeModel:null, recipeArtifact:null, recipeFlags0:null,

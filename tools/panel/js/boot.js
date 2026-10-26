@@ -117,6 +117,6 @@ boot().catch(e => {
   console.error(e);
   flash('The panel could not start: ' + e.message, true);
 });
-setInterval(()=>{ if(!state.live) load(); }, 5000);
+setInterval(()=>{ if(!state.job) load(); }, 5000);
 setInterval(()=>{ if(document.visibilityState==='visible') loadLive(); }, 2000);
 setInterval(()=>{ if(document.visibilityState==='visible') loadRequests(); }, 3000);

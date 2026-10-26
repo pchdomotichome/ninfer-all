@@ -357,7 +357,6 @@ export async function runBench(){
     const r = await api('/api/bench/run',{method:'POST',
       headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)});
     state.job = {run_id:r.run_id, total:body.requests, progress:{records:0}};
-    if (!state.live){ state.live=true; connect(); }
   }catch(e){ flash(e.message, true); }
   finally{ $('#btn-run').disabled=false; }
 }
