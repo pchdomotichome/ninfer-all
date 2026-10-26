@@ -104,7 +104,7 @@ function renderSpecPos(){
 // fresh. When the engine is not writing, the panel says so.
 function reqLogNote(d){
   const newest = d.requests?.[0]?.ts_ms;
-  const base = `${d.requests.length} of ${d.lines} jsonl lines`;
+  const base = `${d.requests.length} of ${d.lines} events read`;
   if (!newest) return base;
   const mins = Math.floor((Date.now() - newest) / 60000);
   if (mins < 10) return base;

@@ -16,8 +16,8 @@ from pathlib import Path
 
 import bench
 
-from server import (API, MAX_BODY, MAX_STREAMS, BadField, Handler, Jobs, ProbeJob,
-                    atomic_write, int_field, report_name)
+from server import (API, MAX_BODY, MAX_STREAMS, BadField, Handler, Jobs, JsonlTail,
+                    ProbeJob, atomic_write, int_field, report_name)
 
 
 class Roots:
@@ -275,6 +275,26 @@ def test_the_aiperf_check_is_cached():
         bench.aiperf_ready = real
     assert first["aiperf"]["ready"] is True and second["aiperf"]["why"] == "aiperf 9.9"
     assert len(calls) == 1, calls
+
+
+def test_the_log_tail_reads_only_what_was_appended():
+    """Re-reading the file each poll returned it whole; the tail must not duplicate."""
+    with tempfile.TemporaryDirectory() as tmp:
+        log = Path(tmp) / "server.requests.jsonl"
+        tail = JsonlTail()
+        log.write_text('{"event":"request_done","i":1}\n{"event":"other"}\n')
+        assert [e["i"] for e in tail.events(log)] == [1]
+
+        with log.open("a") as fh:
+            fh.write('{"event":"throughput","i":2}\n{"event":"request_done","i":3')
+        assert [e["i"] for e in tail.events(log)] == [1, 2], "half a line counted"
+
+        with log.open("a") as fh:
+            fh.write('}\n')
+        assert [e["i"] for e in tail.events(log)] == [1, 2, 3]
+
+        log.write_text('{"event":"throughput","i":9}\n')      # truncated in place
+        assert [e["i"] for e in tail.events(log)] == [9], "shrank and did not restart"
 
 
 if __name__ == "__main__":

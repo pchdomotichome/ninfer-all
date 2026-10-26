@@ -177,6 +177,54 @@ class Jobs:
             return [dict(v) for v in self._runs.values()]
 
 
+class JsonlTail:
+    """
+    Follows the server's request log, reading only what was appended.
+
+    /api/requests and /api/history read, split and parsed the whole file on every
+    poll: 0.3 s of work every two seconds over 28 MiB, for the last few dozen rows.
+    """
+
+    KEEP = 2000                    # events held in memory: more than any view shows
+    WANTED = ("request_done", "throughput")
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._inode: int | None = None
+        self._offset = 0           # bytes already read
+        self._rest = ""            # the line that was not finished at the last read
+        self._events: deque = deque(maxlen=self.KEEP)
+
+    def events(self, path: Path) -> list[dict]:
+        """Every wanted event still in the window, oldest first."""
+        with self._lock:
+            try:
+                st = path.stat()
+            except OSError:
+                return list(self._events)
+            if st.st_ino != self._inode or st.st_size < self._offset:
+                # Rotation writes a new file; a smaller size means it was truncated.
+                self._inode, self._offset, self._rest = st.st_ino, 0, ""
+                self._events.clear()
+            if st.st_size > self._offset:
+                try:
+                    with path.open("rb") as fh:
+                        fh.seek(self._offset)
+                        chunk = fh.read().decode("utf-8", "replace")
+                except OSError:
+                    return list(self._events)
+                self._offset = st.st_size
+                *done, self._rest = (self._rest + chunk).split("\n")
+                for line in done:
+                    try:
+                        d = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(d, dict) and d.get("event") in self.WANTED:
+                        self._events.append(d)
+            return list(self._events)
+
+
 class Baselines:
     """
     Normal decode speed per model, and the alerts derived from it.
@@ -384,6 +432,7 @@ class API:
         self._ready: tuple = (False, "")       # aiperf_ready: spawns a subprocess
         self._help_key: tuple | None = None    # binary identity behind _help_flags
         self._help_flags: list = []
+        self.log_tail = JsonlTail()
         self.baselines = Baselines(Path(cfg["panel"].get("state_file") or
                                         (HERE / "panel-state.json")))
         self.baselines.start(cfg["ninfer"]["url"])
@@ -1677,16 +1726,8 @@ class API:
         path = Path(self.cfg["ninfer"].get("log", ""))
         if not path or not path.is_file():
             return {"ok": False}
-        try:
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError:
-            return {"ok": False}
         points = []
-        for line in lines:
-            try:
-                d = json.loads(line)
-            except json.JSONDecodeError:
-                continue
+        for d in self.log_tail.events(path):
             if d.get("event") != "throughput":
                 continue
             tps = d.get("throughput_tokens_per_second") or {}
@@ -1707,25 +1748,16 @@ class API:
         The most recent completed requests, from the server's jsonl.
 
         ninfer's jsonl already carries ttft/decode/prefill/cache and the per-request
-        spec-decode: there is nothing else to parse. The whole file is read (including
-        inode rotation: when the file changes it is read again).
+        spec-decode: there is nothing else to parse.
         """
         path = Path(self.cfg["ninfer"].get("log", ""))
         if not path or not path.is_file():
             return {"ok": False, "error": "config.toml does not define [ninfer] log"}
-        try:
-            lines = path.read_text(errors="replace").splitlines()
-        except OSError as err:
-            return {"ok": False, "error": str(err)}
-        n = int_field((query.get("n") or ["30"])[0], 30)
+        n = max(int_field((query.get("n") or ["30"])[0], 30), 1)
+        events = self.log_tail.events(path)
+        done = [e for e in events if e.get("event") == "request_done"]
         rows = []
-        for line in lines:
-            try:
-                d = json.loads(line)
-            except json.JSONDecodeError:
-                continue
-            if d.get("event") != "request_done":
-                continue
+        for d in reversed(done[-n:]):
             req = d.get("request") or {}
             res = d.get("result") or {}
             t = d.get("timings_seconds") or {}
@@ -1759,9 +1791,7 @@ class API:
                                if drafted else None,
                 "histogram": hist,
             })
-        rows.sort(key=lambda r: r["ts_ms"] or 0, reverse=True)
-        return {"ok": True, "path": str(path), "lines": len(lines),
-                "requests": rows[:max(n, 1)]}
+        return {"ok": True, "path": str(path), "lines": len(events), "requests": rows}
 
     def _live_once(self) -> dict:
         """
