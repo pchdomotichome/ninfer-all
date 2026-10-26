@@ -2026,9 +2026,23 @@ class API:
         state = {"run_id": spec.run_id, "spec": spec, "runner": runner,
                  "status": "running", "server": server}
         self.jobs.add(spec.run_id, state)
+        limit = float(self.cfg.get("aiperf", {}).get("max_run_seconds") or 7200)
+        started = time.monotonic()
 
         def watch():
             while runner.proc.poll() is None:
+                if limit and time.monotonic() - started > limit:
+                    # A hung AIPerf would otherwise hold the job "running" until someone
+                    # presses Stop: the watchdog is the only thing that ends it.
+                    runner.stop()
+                    state["status"] = "failed"
+                    self.publish({"type": "finished", "run_id": spec.run_id, "ok": False,
+                                  "exit": runner.proc.returncode,
+                                  "log_tail": [f"watchdog: the run passed {limit:.0f} s "
+                                               "([aiperf] max_run_seconds) and was killed"]
+                                              + runner.log()[-11:]})
+                    self.jobs.add(spec.run_id, state)
+                    return
                 self.publish({"type": "progress", "run_id": spec.run_id,
                               "progress": runner.progress()})
                 threading.Event().wait(1.0)

@@ -35,6 +35,9 @@ tokenizer = "/mnt/models_local/ninfer/checkpoints/qwen35-4b"
 runs_dir = "/root/AIPerf/runs"
 registry = "/root/AIPerf/registry.jsonl"
 datasets_dir = "/root/AIPerf/datasets"
+# A run that passes this many seconds is hung: the panel kills it and marks it
+# failed instead of leaving the job "running" forever. 0 disables the limit.
+max_run_seconds = 7200
 # Download of public HuggingFace datasets (AIPerf's cache).
 hf_cache = "/root/AIPerf/hf"
 # Per-model tokenizer from the router. Without an entry here the above default
