@@ -135,7 +135,7 @@ function renderRailModels(d, rates){
     const ctxPct = cap.max_context ? Math.min(100, (occ.device_main_kv_tokens||0)/cap.max_context*100) : 0;
     const stateLbl = {loaded:'loaded', sleeping:'sleeping', suspended:'suspended', loading:'loading'}[e.state] || e.state;
     return `<div class="rail-model" data-model="${esc(mid)}">
-      <span class="dot ${on?'ok':e.state==='suspended'?'blue':e.state==='loading'?'warn':'off'}"></span>
+      <span aria-hidden="true" class="dot ${on?'ok':e.state==='suspended'?'blue':e.state==='loading'?'warn':'off'}"></span>
       <span class="nm">${esc(mid)}</span>
       <span class="dim2">${stateLbl}</span>
       <span class="sep">|</span>
@@ -209,7 +209,7 @@ function renderRail(d, loadOk, rates){
     ? occ.device_main_kv_tokens/cap.kv_capacity_tokens*100 : null;
   const kvCol = kvPct==null ? 'var(--dim)' : kvPct>=95?'var(--red)':kvPct>=85?'var(--amber)':'var(--teal)';
   $('#rail-global').innerHTML = `
-    <span class="item"><span class="dot ${live.length?'ok':'off'}"></span>
+    <span class="item"><span aria-hidden="true" class="dot ${live.length?'ok':'off'}"></span>
       <span class="val">${live.length?live.length+' in memory':'no model'}</span></span>
     <span class="item"><span class="lbl">KV</span>
       <span class="gauge ${kvPct!=null&&kvPct>90?'warn':''}"><i style="width:${(kvPct??0).toFixed(0)}%"></i></span>
@@ -320,7 +320,7 @@ function renderEngineCards(d, rates){
     const ctxPct = ctxCap ? Math.min(100, (occ.device_main_kv_tokens||0)/ctxCap*100) : 0;
     return `<div class="engine-card${on?'':' off'}">
       <div class="ec-head">
-        <span class="dot ${on?'ok pulse':e.state==='suspended'?'blue':e.state==='loading'?'warn':'off'}"></span>
+        <span aria-hidden="true" class="dot ${on?'ok pulse':e.state==='suspended'?'blue':e.state==='loading'?'warn':'off'}"></span>
         <b>${esc(mid)}</b>
         <span class="ec-state">${esc({loaded:'loaded',sleeping:'sleeping',suspended:'suspended on host',loading:'loading'}[e.state]||e.state)}</span>
         <span class="spacer"></span>

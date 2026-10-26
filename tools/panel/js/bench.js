@@ -138,7 +138,7 @@ function renderStrip(){
   const best = runs.filter(r=>r.out_tps_avg!=null).sort((a,b)=>b.out_tps_avg-a.out_tps_avg)[0];
   const a = state.cfg?.aiperf;
   $('#strip').innerHTML = `
-    <span><span class="dot ${a?.ready?'ok':'bad'}"></span><b>AIPerf</b>
+    <span><span aria-hidden="true" class="dot ${a?.ready?'ok':'bad'}"></span><b>AIPerf</b>
       <span class="k">${a?.ready ? esc(a.why) : esc(a?.why||'?')}</span></span>
     <span><b>${runs.length}</b> <span class="k">runs</span></span>
     <span><b>${best ? best.out_tps_avg.toFixed(0)+' tok/s' : '—'}</b>

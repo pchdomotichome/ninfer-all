@@ -60,7 +60,7 @@ function buildModelRow(m, d, rich){
   const meta = `ctx ${ar.ctx??'—'}${ar.spec?` · ${ar.spec}`:''}${ar.vision?' · vision':''}`;
   return `<div class="model-row${rich?' rich':''} ${st!=='unloaded'?'live':''}">
     ${star}
-    <span class="dot ${dotCls}"></span>
+    <span class="dot ${dotCls}" role="img" aria-label="${st}"></span>
     <span class="nm" title="${esc(m.id)}">${esc(m.id)}${failed}</span>
     <span class="mt">${meta}</span>
     <span class="acts">${act}${gear}</span>
@@ -89,8 +89,9 @@ export function renderQuickLoad(d){
       const dot = st==='loaded' ? 'ok' : st==='sleeping' ? 'warn'
         : st==='suspended' ? 'blue' : 'off';
       return `<button class="chip${on?' on':''}" data-act="${on?'unload':'load'}"
-          data-model="${esc(m.id)}" title="${on?'Unload':'Load'} ${esc(m.id)}">
-          <span class="dot ${dot}"></span>${esc(m.id)}${st==='loaded'?' · active':''}</button>`;
+          data-model="${esc(m.id)}" title="${on?'Unload':'Load'} ${esc(m.id)}"
+          aria-label="${on?'Unload':'Load'} ${esc(m.id)}">
+          <span aria-hidden="true" class="dot ${dot}"></span>${esc(m.id)}${st==='loaded'?' · active':''}</button>`;
     }).join('') + '</div>';
 }
 
@@ -156,7 +157,7 @@ export function openModelCfg(m){
   $('#modal-cfg-title').textContent = 'Config · ' + m.id;
   $('#modal-cfg-body').innerHTML = `
     <dl class="kv">
-      <dt>state</dt><dd><span class="dot ${stDot}" style="display:inline-block;margin-right:6px"></span>${esc(m.status?.value || '—')}</dd>
+      <dt>state</dt><dd><span aria-hidden="true" class="dot ${stDot}" style="display:inline-block;margin-right:6px"></span>${esc(m.status?.value || '—')}</dd>
       <dt>context</dt><dd>${ar.ctx ?? '—'}</dd>
       <dt>spec decode</dt><dd>${ar.spec ?? 'off'}</dd>
       <dt>residency</dt><dd>${esc(res.state || '—')}</dd>
