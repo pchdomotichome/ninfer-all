@@ -1919,7 +1919,9 @@ class API:
             target = f"{url}{path}"
             payload = json.dumps({"model": model}).encode()
         else:
-            target = f"{url}/v1/models/{model}/{action}"
+            # The model id is a name, and names carry slashes and spaces: quoting it is
+            # what keeps `/v1/models/a/b/suspend` from becoming a different route.
+            target = f"{url}/v1/models/{urllib.parse.quote(model, safe='')}/{action}"
             payload = json.dumps({}).encode()
         req = urllib.request.Request(target, data=payload, method="POST",
                                      headers={"Content-Type": "application/json"})

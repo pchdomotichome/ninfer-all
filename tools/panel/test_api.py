@@ -321,6 +321,31 @@ def test_shutdown_leaves_a_finished_job_alone():
     api.shutdown()
 
 
+def test_the_model_name_is_quoted_in_the_control_url():
+    """A model id with a slash or a space used to become a different route."""
+    import server
+
+    api = object.__new__(API)
+    api.cfg = {"ninfer": {"url": "http://127.0.0.1:9081"}}
+    seen = []
+
+    class Answer:
+        def __enter__(self):
+            return io.BytesIO(b'{"ok": true}')
+
+        def __exit__(self, *_a):
+            return False
+
+    real = server.urllib.request.urlopen
+    server.urllib.request.urlopen = lambda req, timeout=None: (seen.append(req.full_url)
+                                                               or Answer())
+    try:
+        api.control({"action": "suspend", "model": "org/model x"})
+    finally:
+        server.urllib.request.urlopen = real
+    assert seen == ["http://127.0.0.1:9081/v1/models/org%2Fmodel%20x/suspend"], seen
+
+
 if __name__ == "__main__":
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):
