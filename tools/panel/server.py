@@ -1956,6 +1956,11 @@ class API:
                 self.publish({"type": "progress", "run_id": spec.run_id,
                               "progress": runner.progress()})
                 threading.Event().wait(1.0)
+            if state["status"] == "stopped":
+                # Someone pressed Stop. Ingesting what AIPerf left behind would
+                # register a half run and tell the page it failed.
+                self.publish({"type": "stopped", "run_id": spec.run_id})
+                return
             entry = bench.ingest(run_dir, spec, self.cfg)
             if entry:
                 bench.append_registry(Path(self.cfg["aiperf"]["registry"]), entry)
@@ -1976,9 +1981,12 @@ class API:
         state = self.jobs.get(run_id) if run_id else None
         if not state:
             return 404, {"error": "there is no such live run"}
-        state["runner"].stop()
-        state["status"] = "stopped"
-        return 200, {"run_id": run_id, "status": "stopped"}
+        if state["status"] == "running":
+            # Set it before the process dies: the watch thread reads it to know this
+            # exit was a Stop and not a failure.
+            state["status"] = "stopped"
+            state["runner"].stop()
+        return 200, {"run_id": run_id, "status": state["status"]}
 
 
 class Handler(BaseHTTPRequestHandler):

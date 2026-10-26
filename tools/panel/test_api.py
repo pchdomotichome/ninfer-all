@@ -7,9 +7,13 @@ or a body is untrusted: it must never pick which file gets read or written.
 """
 
 import io
+import subprocess
 import tempfile
 import threading
+import types
 from pathlib import Path
+
+import bench
 
 from server import (API, MAX_BODY, BadField, Handler, ProbeJob, int_field,
                     report_name)
@@ -126,6 +130,33 @@ def test_a_valid_body_still_parses():
     handler = _body_of({"Content-Length": "13"}, b'{"model":"m"}')
     assert handler.sent == [(200, {"got": {"model": "m"}})], handler.sent
     assert _body_of({}).sent == [(200, {"got": {}})]
+
+
+def test_stopping_a_dead_process_does_not_raise():
+    """poll() and getpgid are two steps, and the process can die in between: the
+    ProcessLookupError used to escape the request and kill the connection."""
+    gone = subprocess.Popen(["true"])
+    gone.wait()                                  # reaped: its pid no longer exists
+
+    class Dead:
+        pid = gone.pid
+        def poll(self):                          # says "running", then it is not
+            return None
+
+    runner = object.__new__(bench.Runner)
+    runner.proc = Dead()
+    runner.stop()
+
+
+def test_the_run_is_marked_stopped_before_the_process_is_killed():
+    """The watch thread reads that status to tell a Stop from a failure."""
+    api = object.__new__(API)
+    seen = []
+    api.jobs = {"r": {"status": "running",
+                      "runner": types.SimpleNamespace(
+                          stop=lambda: seen.append(api.jobs["r"]["status"]))}}
+    assert api.stop({"run_id": "r"}) == (200, {"run_id": "r", "status": "stopped"})
+    assert seen == ["stopped"], seen
 
 
 if __name__ == "__main__":

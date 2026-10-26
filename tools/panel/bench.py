@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -364,14 +365,29 @@ class Runner:
         return partial
 
     def stop(self) -> None:
+        """
+        SIGTERM the whole group (aiperf spawns children over ZMQ, so the pid alone
+        leaves them behind), then SIGKILL if it did not go.
+
+        A process that is already gone is not an error: _pump reaps it, and the
+        window between poll() and the signal is wide enough to lose that race.
+        """
         if not self.proc or self.proc.poll() is not None:
             return
-        os.killpg(os.getpgid(self.proc.pid), 15)  # grupo entero: aiperf usa ZMQ
+        if not self._signal(signal.SIGTERM):
+            return
         try:
             self.proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            os.killpg(os.getpgid(self.proc.pid), 9)
-            self.proc.wait(timeout=10)
+            self._signal(signal.SIGKILL)
+
+    def _signal(self, sig: int) -> bool:
+        """Send sig to the process group; False when there is nothing left to signal."""
+        try:
+            os.killpg(os.getpgid(self.proc.pid), sig)
+        except ProcessLookupError:
+            return False
+        return True
 
 
 # --------------------------------------------------------------------------- ingest

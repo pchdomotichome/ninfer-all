@@ -402,6 +402,11 @@ export function connect(){
         }
       }
       load();
+    } else if (m.type==='stopped'){
+      // A stopped run registers nothing: saying it "registered no results" is a lie.
+      $('#btn-stop').disabled=true;
+      if (state.job?.run_id===m.run_id){ state.job=null; renderLive(null); }
+      load();
     } else if (m.type==='convert' && state.convert?.run_id===m.run_id){
       const pre = $('#convlogpre');
       if (pre){ pre.textContent = m.log_tail.join('\n'); pre.scrollTop = pre.scrollHeight; }
