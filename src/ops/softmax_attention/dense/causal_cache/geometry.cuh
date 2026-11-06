@@ -24,6 +24,10 @@ struct CausalAttentionGeometry {
 
 using CausalD256H24Kv4 = CausalAttentionGeometry<6, 4, 1>;
 using CausalD256H16Kv2 = CausalAttentionGeometry<8, 2, 2>;
+// Qwen3.5's 16-query-head, 4-KV-head models (the 4B and the 9B): group 4. Their 16 query heads
+// overlap CausalD256H16Kv2's, so a call named by its query heads alone cannot tell them apart;
+// this geometry is reached through `with_causal_geometry`, which is told the KV count.
+using CausalD256H16Kv4 = CausalAttentionGeometry<4, 4, 2>;
 
 // Whether `query_heads` over `kv_heads` is one of those geometries or a run of its KV heads.
 [[nodiscard]] constexpr bool causal_attention_geometry_supported(std::int32_t query_heads,
@@ -31,7 +35,8 @@ using CausalD256H16Kv2 = CausalAttentionGeometry<8, 2, 2>;
     if (kv_heads <= 0 || query_heads % kv_heads != 0) { return false; }
     const std::int32_t group = query_heads / kv_heads;
     return (group == CausalD256H24Kv4::GroupSize && kv_heads <= CausalD256H24Kv4::ModelKVHeads) ||
-           (group == CausalD256H16Kv2::GroupSize && kv_heads <= CausalD256H16Kv2::ModelKVHeads);
+           (group == CausalD256H16Kv2::GroupSize && kv_heads <= CausalD256H16Kv2::ModelKVHeads) ||
+           (group == CausalD256H16Kv4::GroupSize && kv_heads <= CausalD256H16Kv4::ModelKVHeads);
 }
 
 // Calls `f.template operator()<Geometry>()` with the geometry of `query_heads` over `kv_heads`.
@@ -44,6 +49,9 @@ decltype(auto) with_causal_geometry(std::int32_t query_heads, std::int32_t kv_he
     if (query_heads / kv_heads == CausalD256H24Kv4::GroupSize) {
         return f.template operator()<CausalD256H24Kv4>();
     }
+    if (query_heads / kv_heads == CausalD256H16Kv4::GroupSize) {
+        return f.template operator()<CausalD256H16Kv4>();
+    }
     return f.template operator()<CausalD256H16Kv2>();
 }
 
@@ -51,10 +59,12 @@ decltype(auto) with_causal_geometry(std::int32_t query_heads, std::int32_t kv_he
 // the geometries' counts (6, 12, 18 or 24, and 8 or 16) do not overlap.
 template <typename F>
 decltype(auto) with_causal_query_geometry(std::int32_t query_heads, F&& f) {
-    const std::int32_t group = query_heads % CausalD256H24Kv4::GroupSize == 0
-                                   ? CausalD256H24Kv4::GroupSize
-                                   : CausalD256H16Kv2::GroupSize;
-    return with_causal_geometry(query_heads, query_heads / group, static_cast<F&&>(f));
+    // Two branches on purpose: routing through `with_causal_geometry` would instantiate `f` for
+    // every geometry there, including the group-4 one whose kernels only some callers build.
+    if (query_heads % CausalD256H24Kv4::GroupSize == 0) {
+        return f.template operator()<CausalD256H24Kv4>();
+    }
+    return f.template operator()<CausalD256H16Kv2>();
 }
 
 // The query heads of the model whose geometry a call with `query_heads` takes: a tensor-parallel

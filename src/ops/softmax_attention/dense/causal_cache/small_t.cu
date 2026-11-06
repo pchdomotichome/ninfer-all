@@ -513,7 +513,11 @@ void causal_attention_small_t_load_modules(std::int32_t q_heads, std::int32_t kv
     if (!kv_cache_is_int8_family(storage)) { return; }
     // One unit per width, geometry and input holds every INT8-family storage
     // (small_t_i8_w<N>_h<H>_<input>.cu), so a unit's module serves them all.
-    with_causal_geometry(q_heads, kv_heads, [&]<typename Geometry>() {
+    // The INT8 small-T units are built for the two tiling geometries (group 6 and 8); a model whose
+    // heads divide the other way, like this fork's 16-query/4-KV Qwen3.5 pair, takes the group-8
+    // tiling with its own KV count from the launch grid, as its other small-T calls do.
+    (void)kv_heads;
+    with_causal_query_geometry(q_heads, [&]<typename Geometry>() {
         constexpr int kWidest  = Geometry::ModelQHeads == 24 ? 8 : 6;
         const auto load_widths = [&]<typename CacheInput>(std::int32_t last) {
             CausalSmallTInvocation invocation{};

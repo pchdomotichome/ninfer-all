@@ -350,8 +350,33 @@ void launch_tc_partial_i8(const Tensor& q, CacheInput input, const Tensor& pos, 
 template <typename Geometry, int TokenTile, typename CacheInput>
 __global__ void small_t_i8_module_anchor() {}
 
+// The INT8 tiled kernels are built for the group-6 and group-8 tilings; their tile configuration
+// (PVNtPerWarp over the group) has no valid shape at group 4. A group-4 model, this fork's
+// 16-query/4-KV Qwen3.5 pair, is refused here rather than instantiating a wrong tile: its small-T
+// calls take the group-8 tiling with their own KV count, and its INT8-family storage is not
+// supported in this build.
 template <typename Geometry, int TokenTile, typename CacheInput>
-void launch_small_t_i8(bool multi_batch, bool masked, const Tensor& q, CacheInput input, const Tensor& pos, float scale,
+void launch_small_t_i8(bool multi_batch, bool masked, const Tensor& q, CacheInput input,
+                       const Tensor& pos, float scale, PagedKVBatchLayerView cache,
+                       const CausalSmallTInvocation& invocation, std::int32_t logical_capacity,
+                       std::int32_t implementation_window, std::int32_t splits,
+                       std::int32_t wave_splits, Tensor& partial_acc, Tensor& partial_m,
+                       Tensor& partial_l, cudaStream_t stream) {
+    if constexpr (Geometry::GroupSize == 4) {
+        (void)multi_batch; (void)masked; (void)q; (void)input; (void)pos; (void)scale; (void)cache;
+        (void)invocation; (void)logical_capacity; (void)implementation_window; (void)splits;
+        (void)wave_splits; (void)partial_acc; (void)partial_m; (void)partial_l; (void)stream;
+        throw std::invalid_argument("int8 small-T: this build has no group-4 tiling");
+    } else {
+        launch_small_t_i8_impl<Geometry, TokenTile, CacheInput>(
+            multi_batch, masked, q, input, pos, scale, cache, invocation, logical_capacity,
+            implementation_window, splits, wave_splits, partial_acc, partial_m, partial_l, stream);
+    }
+}
+
+template <typename Geometry, int TokenTile, typename CacheInput>
+void launch_small_t_i8_impl(bool multi_batch, bool masked, const Tensor& q, CacheInput input,
+                            const Tensor& pos, float scale,
                        PagedKVBatchLayerView cache, const CausalSmallTInvocation& invocation,
                        std::int32_t logical_capacity, std::int32_t implementation_window,
                        std::int32_t splits, std::int32_t wave_splits, Tensor& partial_acc,
