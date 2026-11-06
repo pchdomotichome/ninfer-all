@@ -249,8 +249,15 @@ int run_case(const Case& c, std::uint32_t seed) {
         if (tokens > 8) { calls.emplace_back(tokens, false); }
     }
     for (const auto& [tokens, device_resident] : calls) {
-        const ops::GgufMoeWeights banks{gate.view(),  up.view(),  down.view(), sgate.view(),
-                                        sup.view(),   sdown.view(), kExperts,  device_resident};
+        const ops::GgufMoeWeights banks{.gate         = gate.view(),
+                                        .up           = up.view(),
+                                        .down         = down.view(),
+                                        .shared_gate  = sgate.view(),
+                                        .shared_up    = sup.view(),
+                                        .shared_down  = sdown.view(),
+                                        .experts      = kExperts,
+                                        .width        = kWidth,
+                                        .device_resident = device_resident};
         std::normal_distribution<float> normal(0.0f, 1.0f);
         std::uniform_real_distribution<float> unit(0.05f, 1.0f);
         std::vector<__nv_bfloat16> m(std::size_t(kHidden) * tokens);
@@ -356,9 +363,15 @@ int run_case(const Case& c, std::uint32_t seed) {
                     };
                     const std::size_t base = tables.size() - 3;
                     const ops::GgufMoeWeights part_banks{
-                        view(gate, base), view(up, base + 1), view(down, base + 2),
-                        sgate.view(),     sup.view(),         sdown.view(),
-                        kExperts,         device_resident};
+                        .gate            = view(gate, base),
+                        .up              = view(up, base + 1),
+                        .down            = view(down, base + 2),
+                        .shared_gate     = sgate.view(),
+                        .shared_up       = sup.view(),
+                        .shared_down     = sdown.view(),
+                        .experts         = kExperts,
+                        .width           = kWidth,
+                        .device_resident = device_resident};
                     fixed.emplace_back(std::size_t(kHidden) * tokens * 8);
                     parts.push_back(Tensor(fixed.back().p, DType::I64, {kHidden, tokens}));
                     ops::moe_experts_gguf_part(t_m, t_ids, t_w, p == at ? &t_s : nullptr,
@@ -448,15 +461,16 @@ int run_case(const Case& c, std::uint32_t seed) {
                     buffers.push_back(table_of(down_run));
                     const std::size_t base = buffers.size() - 6;
                     const ops::GgufMoeWeights part_banks{
-                        view(gate.format, buffers[base], gate.row_bytes),
-                        view(up.format, buffers[base + 1], up.row_bytes),
-                        view(down.format, buffers[base + 2], down.row_bytes),
-                        view(sgate.format, buffers[base + 3], sgate.row_bytes),
-                        view(sup.format, buffers[base + 4], sup.row_bytes),
-                        view(sdown.format, buffers[base + 5], down_bytes),
-                        kExperts,
-                        device_resident,
-                        width};
+                        .gate            = view(gate.format, buffers[base], gate.row_bytes),
+                        .up              = view(up.format, buffers[base + 1], up.row_bytes),
+                        .down            = view(down.format, buffers[base + 2], down.row_bytes),
+                        .shared_gate     = view(sgate.format, buffers[base + 3], sgate.row_bytes),
+                        .shared_up       = view(sup.format, buffers[base + 4], sup.row_bytes),
+                        .shared_down     = view(sdown.format, buffers[base + 5], down_bytes),
+                        .experts         = kExperts,
+                        .width           = kWidth,
+                        .device_resident = device_resident,
+                        .shared_width    = width};
                     buffers.push_back(std::move(gate_run));
                     buffers.push_back(std::move(up_run));
                     buffers.push_back(std::move(down_run));

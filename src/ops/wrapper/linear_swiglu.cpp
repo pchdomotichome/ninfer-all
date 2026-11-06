@@ -5,6 +5,8 @@
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/silu_mul.h"
 
+#include <array>
+
 #include "ops/linear/fp8/fp8_format.h"
 #include "ops/linear/gguf/gguf_linear.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
@@ -392,6 +394,34 @@ void linear_swiglu_fused_rmsnorm_int8(const Tensor& residual, const Tensor& norm
     detail::unified::nvfp4_linear_swiglu_int8_fused_norm_launch(
         residual, norm_weight, eps, gate_up_weight, out, workspace,
         detail::Nvfp4Int8Mainloop::Grouped, stream);
+}
+
+namespace {
+
+// The shapes an integer-activation decode route is registered for. `hidden` is the parent's K,
+// `intermediate` half its N.
+struct SwiGluShape {
+    std::int32_t hidden;
+    std::int32_t intermediate;
+    bool a8_int_decode;
+};
+
+constexpr std::array<SwiGluShape, 3> kSwiGluShapes{{
+    {5120, 17408, true},   // the 5120-hidden model
+    {2048, 6144, false},   // the 2048-hidden model
+    {4096, 12288, false},  // the 4096-hidden dense model
+}};
+
+} // namespace
+
+bool linear_swiglu_compiles_a8_int_decode(std::int32_t gate_up_rows, std::int32_t input_rows) {
+    for (const auto& row : kSwiGluShapes) {
+        if (row.a8_int_decode && gate_up_rows == 2 * row.intermediate &&
+            input_rows == row.hidden) {
+            return true;
+        }
+    }
+    return false;
 }
 
 } // namespace ninfer::ops

@@ -128,4 +128,12 @@ void linear_swiglu_fused_rmsnorm_int8(const Tensor& residual, const Tensor& norm
                                       const Weight& gate_up_weight, Tensor& out, LinearPolicy policy,
                                       WorkspaceArena& workspace, cudaStream_t stream);
 
+/**
+ * Whether this build carries an integer-activation decode route for a gate_up parent of this shape:
+ * the 5120-hidden model's 34816x5120 pair. `--mlp-a8-decode` widens the verify-phase gate_up policy
+ * only where the answer is true.
+ */
+[[nodiscard]] bool linear_swiglu_compiles_a8_int_decode(std::int32_t gate_up_rows,
+                                                        std::int32_t input_rows);
+
 } // namespace ninfer::ops
