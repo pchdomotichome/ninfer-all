@@ -14,6 +14,8 @@
 
 #include <chrono>
 #include <exception>
+#include <fstream>
+#include <iterator>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -1050,7 +1052,21 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
     try {
         lease = lease_query_model(req);
     } catch (const ApiException& exception) {
-        write_openai_error(res, exception.error());
+        // The WebUI reads /props before any model is loaded to learn that it may switch models:
+        // answer the way llama.cpp's router does instead of failing the lease.
+        if (!options_.router() || req.has_param("model")) {
+            write_openai_error(res, exception.error());
+            return;
+        }
+        const nlohmann::json router_props = {
+            {"role", "router"},
+            {"model_alias", "ninfer"},
+            {"model_path", "none"},
+            {"default_generation_settings", {{"params", nlohmann::json::object()}, {"n_ctx", 0}}},
+            {"build_info", "ninfer " + options_.build_version},
+            {"cors_proxy_enabled", options_.webui_mcp_proxy},
+        };
+        res.set_content(router_props.dump(), "application/json");
         return;
     }
     GenerationService& service          = lease.service();
@@ -1072,8 +1088,18 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
         {"min_p", overrides.min_p.value_or(preset.min_p)},
         {"presence_penalty", overrides.presence_penalty.value_or(preset.presence_penalty)},
         {"frequency_penalty", overrides.frequency_penalty.value_or(preset.frequency_penalty)},
+        {"dry_multiplier", overrides.dry_multiplier.value_or(preset.dry_multiplier)},
+        {"dry_base", overrides.dry_base.value_or(preset.dry_base)},
+        {"dry_allowed_length", overrides.dry_allowed_length.value_or(preset.dry_allowed_length)},
+        {"dry_penalty_last_n", overrides.dry_penalty_last_n.value_or(preset.dry_penalty_last_n)},
     };
     params["seed"] = overrides.seed ? nlohmann::json(*overrides.seed) : nlohmann::json(-1);
+    // llama.cpp's WebUI shows its model list, and switches models, only when /props says the
+    // server is a router, and it takes its thinking controls from this template.
+    std::string chat_template;
+    if (std::ifstream in(options.chat_template_path); in) {
+        chat_template.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    }
     nlohmann::json props = {
         {"default_generation_settings",
          {{"n_ctx", facts.capacity.max_context},
@@ -1092,6 +1118,12 @@ void HttpServer::handle_props(const httplib::Request& req, httplib::Response& re
         // The WebUI ungreys its "Use llama-server proxy" option from this flag alone.
         {"cors_proxy_enabled", options_.webui_mcp_proxy},
     };
+    if (options_.router()) {
+        props["role"] = "router";
+    }
+    if (!chat_template.empty()) {
+        props["chat_template"] = std::move(chat_template);
+    }
     // --ui-config-file: the WebUI takes these as its defaults where the user changed nothing.
     if (!options_.ui_settings.empty()) {
         props["ui_settings"] = nlohmann::json::parse(options_.ui_settings);
@@ -1124,13 +1156,14 @@ void HttpServer::handle_models(const httplib::Request&, httplib::Response& res) 
             models.push_back(std::move(description));
             continue;
         }
-        models.push_back(ModelDescription{.id           = status.id,
-                                          .status       = model_state_name(status.state),
-                                          .loaded_facts = false,
-                                          .args         = status.arguments,
-                                          .aliases      = status.aliases,
-                                          .failed       = status.failed,
-                                          .last_error   = status.last_error});
+        models.push_back(ModelDescription{.id            = status.id,
+                                          .max_model_len = status.max_context,
+                                          .status        = model_state_name(status.state),
+                                          .loaded_facts  = false,
+                                          .args          = status.arguments,
+                                          .aliases       = status.aliases,
+                                          .failed        = status.failed,
+                                          .last_error    = status.last_error});
     }
     res.set_content(make_models_list(models, unix_time_now()), "application/json");
 }

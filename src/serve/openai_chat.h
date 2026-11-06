@@ -17,6 +17,7 @@
 namespace ninfer::serve {
 
 struct GenerationOutcome;
+struct GenerationMetrics;
 
 struct OpenAIChatRequest {
     std::string model;
@@ -98,4 +99,8 @@ private:
     bool finished_                          = false;
 };
 
+
+// The speculative-decoding block of a response's metrics: draft window, verify steps, accepted
+// tokens and the acceptance histogram, which a client reads to size its draft window.
+nlohmann::json spec_decode_metrics_json(const GenerationMetrics& metrics);
 } // namespace ninfer::serve

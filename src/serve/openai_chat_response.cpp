@@ -464,4 +464,40 @@ std::vector<std::string> OpenAIChatStream::finish(const GenerationOutcome& outco
     return events;
 }
 
+
+Json spec_decode_metrics_json(const GenerationMetrics& metrics) {
+    Json histogram = Json::array();
+    // accepted_per_position[i] counts the verify steps whose draft position i was accepted.
+    // Acceptance is a prefix, so position i is accepted only if every earlier one was, and
+    // `steps accepting at least i+1 drafts` == accepted_per_position[i]. Differencing
+    // consecutive tails yields the steps that accepted exactly j drafts; the last bucket is
+    // the full draft window.
+    std::uint64_t at_least = metrics.speculative_rounds;
+    for (std::uint32_t j = 0; j <= metrics.speculative_draft_window; ++j) {
+        const std::uint64_t tail =
+            j < metrics.speculative_accepted_per_position.size()
+                ? metrics.speculative_accepted_per_position[j]
+                : 0;
+        histogram.push_back(tail <= at_least ? at_least - tail : 0);
+        at_least = tail;
+    }
+    Json output = {{"producer", "ninfer"},
+                   {"num_spec_tokens", metrics.speculative_draft_window},
+                   {"verify_steps", metrics.speculative_rounds},
+                   {"draft_tokens", metrics.speculative_draft_tokens},
+                   {"accepted_draft_tokens", metrics.speculative_accepted_tokens},
+                   {"acceptance_histogram", std::move(histogram)}};
+    if (metrics.speculative_rounds != 0) {
+        output["mean_acceptance_length"] =
+            1.0 + static_cast<double>(metrics.speculative_accepted_tokens) /
+                      static_cast<double>(metrics.speculative_rounds);
+    }
+    if (metrics.speculative_draft_tokens != 0) {
+        output["draft_acceptance_rate"] =
+            static_cast<double>(metrics.speculative_accepted_tokens) /
+            static_cast<double>(metrics.speculative_draft_tokens);
+    }
+    return output;
+}
+
 } // namespace ninfer::serve

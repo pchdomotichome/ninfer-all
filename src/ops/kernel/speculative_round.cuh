@@ -405,8 +405,8 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_accept_coupled_draf
     const std::int32_t* row_drafts  = drafts + row * k;
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
     const Logit* row_logits         = logits + first_column * physical_rows;
-    const bool penalties =
-        cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.token_mask != nullptr;
+    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f ||
+                           cfg.dry_penalty != nullptr || cfg.token_mask != nullptr;
 
     if (!(cfg.temperature > 0.0f) && !penalties) {
         if (tid == 0) {
@@ -564,8 +564,8 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     if (col > extent) { return; }
     const SamplingConfig cfg = configs[row];
     const bool greedy        = !(cfg.temperature > 0.0f);
-    const bool penalties =
-        cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.token_mask != nullptr;
+    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f ||
+                           cfg.dry_penalty != nullptr || cfg.token_mask != nullptr;
     if ((greedy && !penalties) || token_domain <= kSamplerTileItems) { return; }
     workspace = speculative_workspace_row(workspace, workspace_row_stride, row);
     if (partial == 0 && threadIdx.x == 0) {
@@ -656,8 +656,8 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
     if (token_domain <= kSamplerTileItems) { return; }
     const bool greedy    = !(cfg.temperature > 0.0f);
-    const bool penalties =
-        cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f || cfg.token_mask != nullptr;
+    const bool penalties = cfg.presence_penalty != 0.0f || cfg.frequency_penalty != 0.0f ||
+                           cfg.dry_penalty != nullptr || cfg.token_mask != nullptr;
 
     if (greedy && !penalties) {
         if constexpr (SparseProposal) {
