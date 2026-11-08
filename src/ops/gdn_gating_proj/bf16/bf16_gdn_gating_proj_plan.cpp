@@ -188,6 +188,16 @@ bool is_35(const Bf16GdnGatingProblem& problem) noexcept {
     return problem.heads == 32 && problem.input_rows == 2048;
 }
 
+// Qwen3.5-9B: the 35B's 32 control rows at the 27B's wider input rows, so it takes the
+// 128-column tile the 27B takes and the cooperative schedules both of them use.
+bool is_qwen4(const Bf16GdnGatingProblem& problem) noexcept {
+    return problem.heads == 32 && problem.input_rows == 2560;
+}
+
+bool is_qwen9(const Bf16GdnGatingProblem& problem) noexcept {
+    return problem.heads == 32 && problem.input_rows == 4096;
+}
+
 bool schedule_uses_mma(Bf16GdnGatingScheduleId schedule) noexcept {
     switch (schedule) {
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
@@ -320,6 +330,78 @@ std::size_t checked_partial_bytes(std::int32_t heads, std::int32_t split_k, std:
     return elements * sizeof(float);
 }
 
+// Every cooperative launcher below takes the same arguments and differs only in the geometry
+// its kernel was compiled for, so the choice is one of three function pointers rather than a
+// branch at every schedule. Adding a geometry is then one row here instead of one branch per
+// schedule.
+using GdnGatingCooperativeLaunch = bool (*)(Bf16GdnGatingTokenVariant, const Tensor&,
+                                            const Weight&, const Weight&, const Tensor&,
+                                            const Tensor&, void*, Tensor&, Tensor&,
+                                            std::int32_t, cudaStream_t);
+
+GdnGatingCooperativeLaunch cooperative_launch_for(const Bf16GdnGatingScheduleId schedule,
+                                                  const Bf16GdnGatingProblem& problem) {
+    if (is_qwen4(problem)) {
+        // 2560 is 40 blocks of K, so only splits 8, 4 and 2 divide it; the route table below
+        // names no others.
+        switch (schedule) {
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
+            return bf16_gdn_gating_proj_qwen4_mma_split8_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
+            return bf16_gdn_gating_proj_qwen4_mma_split4_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
+            return bf16_gdn_gating_proj_qwen4_mma_split2_launch;
+        default:
+            break;
+        }
+    }
+    if (is_qwen9(problem)) {
+        switch (schedule) {
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
+            return bf16_gdn_gating_proj_qwen9_mma_split32_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit16:
+            return bf16_gdn_gating_proj_qwen9_mma_split16_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
+            return bf16_gdn_gating_proj_qwen9_mma_split8_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
+            return bf16_gdn_gating_proj_qwen9_mma_split4_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
+            return bf16_gdn_gating_proj_qwen9_mma_split2_launch;
+        default:
+            break;
+        }
+    }
+    if (is_35(problem)) {
+        switch (schedule) {
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
+            return bf16_gdn_gating_proj_35_mma_split32_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit16:
+            return bf16_gdn_gating_proj_35_mma_split16_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
+            return bf16_gdn_gating_proj_35_mma_split8_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
+            return bf16_gdn_gating_proj_35_mma_split4_launch;
+        case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
+            return bf16_gdn_gating_proj_35_mma_split2_launch;
+        default:
+            break;
+        }
+    }
+    // The 5120-hidden geometry only has the three narrow splits compiled; its own route
+    // table never names the two wider ones.
+    switch (schedule) {
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
+        return bf16_gdn_gating_proj_mma_split8_launch;
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
+        return bf16_gdn_gating_proj_mma_split4_launch;
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
+        return bf16_gdn_gating_proj_mma_split2_launch;
+    default:
+        break;
+    }
+    throw std::logic_error("BF16 GDN gating: schedule is not a cooperative MMA one");
+}
+
 void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem& problem,
                       const Tensor& x, const Weight& a_weight, const Weight& b_weight,
                       const Tensor& A_log, const Tensor& dt_bias, WorkspaceArena& ws, Tensor& g,
@@ -328,7 +410,13 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
     DeviceSpan scratch{};
     if (plan.workspace_bytes != 0) { scratch = ws.alloc_bytes(plan.workspace_bytes); }
     const auto launch_unsplit = [&] {
-        if (is_35(problem)) {
+        if (is_qwen4(problem)) {
+            bf16_gdn_gating_proj_qwen4_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
+                                                         A_log, dt_bias, g, beta, execution.stream);
+        } else if (is_qwen9(problem)) {
+            bf16_gdn_gating_proj_qwen9_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
+                                                         A_log, dt_bias, g, beta, execution.stream);
+        } else if (is_35(problem)) {
             bf16_gdn_gating_proj_35_mma_unsplit_launch(plan.token_variant, x, a_weight, b_weight,
                                                        A_log, dt_bias, g, beta, execution.stream);
         } else {
@@ -363,47 +451,13 @@ void execute_resolved(const Bf16GdnGatingPlan& plan, const Bf16GdnGatingProblem&
                                                execution.stream);
         return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit32:
-        finish_cooperative(bf16_gdn_gating_proj_35_mma_split32_launch(
-            plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-            execution.multiprocessor_count, execution.stream));
-        return;
     case Bf16GdnGatingScheduleId::MmaCooperativeSplit16:
-        finish_cooperative(bf16_gdn_gating_proj_35_mma_split16_launch(
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
+    case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
+        finish_cooperative(cooperative_launch_for(plan.schedule, problem)(
             plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
             execution.multiprocessor_count, execution.stream));
-        return;
-    case Bf16GdnGatingScheduleId::MmaCooperativeSplit8:
-        if (is_35(problem)) {
-            finish_cooperative(bf16_gdn_gating_proj_35_mma_split8_launch(
-                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-                execution.multiprocessor_count, execution.stream));
-        } else {
-            finish_cooperative(bf16_gdn_gating_proj_mma_split8_launch(
-                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-                execution.multiprocessor_count, execution.stream));
-        }
-        return;
-    case Bf16GdnGatingScheduleId::MmaCooperativeSplit4:
-        if (is_35(problem)) {
-            finish_cooperative(bf16_gdn_gating_proj_35_mma_split4_launch(
-                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-                execution.multiprocessor_count, execution.stream));
-        } else {
-            finish_cooperative(bf16_gdn_gating_proj_mma_split4_launch(
-                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-                execution.multiprocessor_count, execution.stream));
-        }
-        return;
-    case Bf16GdnGatingScheduleId::MmaCooperativeSplit2:
-        if (is_35(problem)) {
-            finish_cooperative(bf16_gdn_gating_proj_35_mma_split2_launch(
-                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-                execution.multiprocessor_count, execution.stream));
-        } else {
-            finish_cooperative(bf16_gdn_gating_proj_mma_split2_launch(
-                plan.token_variant, x, a_weight, b_weight, A_log, dt_bias, scratch.data, g, beta,
-                execution.multiprocessor_count, execution.stream));
-        }
         return;
     case Bf16GdnGatingScheduleId::MmaUnsplit:
         launch_unsplit();
@@ -468,7 +522,7 @@ const char* bf16_gdn_norm_gating_schedule_name(Bf16GdnNormGatingScheduleId sched
 
 bool bf16_gdn_gating_admits(const Bf16GdnGatingProblem& problem) noexcept {
     if (problem.cols < 1) { return false; }
-    return is_27(problem) || is_35(problem);
+    return is_27(problem) || is_35(problem) || is_qwen9(problem) || is_qwen4(problem);
 }
 
 Bf16GdnGatingPlan bf16_gdn_gating_resolve_candidate(Bf16GdnGatingScheduleId schedule,
@@ -525,6 +579,13 @@ Bf16GdnGatingPlan bf16_gdn_gating_resolve_plan(const Bf16GdnGatingProblem& probl
         throw std::invalid_argument(
             "BF16 GDN gating: exact problem or column count is not admitted");
     }
+    // The 4096-hidden model shares the 2048-hidden model's 32 control rows, so its column
+    // bands are the same ones; only the reduction width differs, and that is a launch-time
+    // constant in the geometry rather than a different route.
+    // The 2560-hidden model has 40 blocks of K, so only the narrow splits are compiled for it and
+    // it takes the 5120-hidden model's table, which names exactly those. Its column bands are that
+    // model's, which is a starting point rather than a measurement at this width.
+    if (is_qwen4(problem)) { return resolve_from_routes(k27Routes, problem, sm_count); }
     return is_27(problem) ? resolve_from_routes(k27Routes, problem, sm_count)
                           : resolve_from_routes(k35Routes, problem, sm_count);
 }
