@@ -478,16 +478,21 @@ struct MoePlan {
     bool iq1m_matrix = true; // ExecutorOptions::iq1m_matrix
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
-        return {gate.view(),
-                up.view(),
-                down.view(),
-                shared_gate_table.view(),
-                shared_up_table.view(),
-                shared_down_table.view(),
-                static_cast<std::int32_t>(gate.pointers.size()),
-                device_resident,
-                shared_gate_table.rows > 0 ? shared_gate_table.rows : 640,
-                iq1m_matrix};
+        // Named fields: a positional list silently shifts past `width`, which this fork added
+        // between `experts` and `device_resident`.
+        return {.gate            = gate.view(),
+                .up              = up.view(),
+                .down            = down.view(),
+                .shared_gate     = shared_gate_table.view(),
+                .shared_up       = shared_up_table.view(),
+                .shared_down     = shared_down_table.view(),
+                .experts         = static_cast<std::int32_t>(gate.pointers.size()),
+                .width           = gate.rows,
+                .device_resident = device_resident,
+                .shared_width    = shared_gate_table.rows > 0
+                                       ? static_cast<std::int32_t>(shared_gate_table.rows)
+                                       : 640,
+                .iq1m_matrix     = iq1m_matrix};
     }
 };
 
