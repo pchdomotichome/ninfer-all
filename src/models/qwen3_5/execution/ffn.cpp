@@ -12,6 +12,7 @@
 #include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/moe_route.h"
 #include "ninfer/ops/moe_route_gguf.h"
+#include "ninfer/ops/moe_experts_blocks.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/silu_mul.h"
 
@@ -82,7 +83,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
         const std::size_t tokens = static_cast<std::size_t>(last);
         const std::size_t pairs  = tokens * static_cast<std::size_t>(gguf->top_k);
         return ops::moe_route_gguf_workspace_bytes(last, gguf->banks.experts) +
-               ops::moe_experts_gguf_workspace_bytes(last) +
+               ops::moe_experts_blocks_workspace_bytes(last) +
                pairs * sizeof(std::int32_t) + pairs * sizeof(float) + tokens * sizeof(float) +
                tokens * static_cast<std::size_t>(gguf->router.ne[0]) *
                    (sizeof(float) + sizeof(std::uint16_t));
@@ -208,7 +209,8 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         ops::moe_route_gguf(hidden, gguf->router, gguf->shared_gate, scratch, ids, weights,
                             shared, stream);
         Tensor expert_rows = scratch.alloc(DType::FP32, {rows, columns});
-        ops::moe_experts_gguf(hidden, ids, weights, shared, gguf->banks, scratch, expert_rows,
+        ops::moe_experts_blocks(hidden, ids, weights, shared, gguf->banks, scratch,
+                                           expert_rows,
                               stream);
         Tensor bf16 = scratch.alloc(DType::BF16, {rows, columns});
         ops::cast_fp32_to_bf16(expert_rows, bf16, stream);

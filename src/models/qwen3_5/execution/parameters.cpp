@@ -353,6 +353,7 @@ public:
         out.shared_gate   = tensor(w.shared_score);
         out.top_k         = std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok;
         out.banks.experts = static_cast<std::int32_t>(gate.size());
+        out.banks.width   = native_weight(model_.weight(w.experts.front().gate).view).n;
         out.banks.device_resident = true;
         return out;
     }
