@@ -1,4 +1,6 @@
 #include "models/qwen3_5/execution/parameters.h"
+
+#include "core/device_buffer.h"
 #include "models/qwen3_5/execution/rotation.h"
 #include "core/qtype.h"
 
@@ -25,7 +27,8 @@ auto with_context(const std::string& context, Function&& function) {
 
 class Prepare {
 public:
-    explicit Prepare(const Model& model) : model_(model) {}
+    Prepare(const Model& model, std::vector<DeviceBuffer>& tables)
+        : model_(model), tables_(tables) {}
 
     // The integer-activation route is an sm_86 addition: it feeds groupwise-int weights to the s8
     // tensor cores, which Ampere has and which no A16 route uses. It is registered per exact shape
@@ -288,12 +291,81 @@ public:
         return out;
     }
 
+    // ── fork: GGUF-blocks MoE ───────────────────────────────────────────────
+    // One bank: a device table of every expert's base pointer. Each expert is a WeightId whose rows
+    // are a contiguous slice of the artifact's fused parent, so a table entry is that slice's device
+    // address and row_bytes is the parent's row stride in its own block format.
+    ops::GgufExpertTable bank(std::span<const WeightId> ids) const {
+        if (ids.empty()) { throw std::invalid_argument("SparseMoe GGUF: empty expert bank"); }
+        QType format           = QType::GGUF_Q8_0;
+        std::int64_t row_bytes = 0;
+        std::vector<const void*> pointers;
+        pointers.reserve(ids.size());
+        for (const WeightId id : ids) {
+            const Weight w = native_weight(model_.weight(id).view);
+            if (!is_gguf(w.qtype)) {
+                throw std::invalid_argument(model_.weight(id).name +
+                                            ": the expert kernels take GGUF block banks");
+            }
+            const auto block = gguf_block_shape(w.qtype);
+            const auto row = static_cast<std::int64_t>(w.k / block.elements) * block.bytes;
+            if (pointers.empty()) {
+                format    = w.qtype;
+                row_bytes = row;
+            } else if (w.qtype != format || row != row_bytes) {
+                throw std::invalid_argument(model_.weight(id).name +
+                                            ": every expert of a bank must share its block type");
+            }
+            pointers.push_back(w.qdata);
+        }
+        tables_.emplace_back(pointers.size() * sizeof(void*));
+        DeviceBuffer& table = tables_.back();
+        table.copy_from_host(pointers.data(), pointers.size() * sizeof(void*));
+        return {format, static_cast<const void* const*>(table.p), row_bytes};
+    }
+
+    // The experts of a GGUF-blocks artifact: the base-pointer tables the expert Op reads, plus the
+    // router and shared gate as the tensors the router Op projects from. Empty for native banks.
+    std::optional<GgufMoeParameters> gguf_moe(const MoeWeights& w) const {
+        if (w.experts.empty()) { return std::nullopt; }
+        if (!is_gguf(native_weight(model_.weight(w.experts.front().gate).view).qtype)) {
+            return std::nullopt;
+        }
+        std::vector<WeightId> gate, up, down;
+        gate.reserve(w.experts.size());
+        up.reserve(w.experts.size());
+        down.reserve(w.experts.size());
+        for (const auto& expert : w.experts) {
+            gate.push_back(expert.gate);
+            up.push_back(expert.up);
+            down.push_back(expert.down);
+        }
+        GgufMoeParameters out;
+        out.banks.gate = bank(gate);
+        out.banks.up   = bank(up);
+        out.banks.down = bank(down);
+        const std::vector<WeightId> shared_gate{w.shared.gate}, shared_up{w.shared.up},
+            shared_down{w.shared.down};
+        out.banks.shared_gate = bank(shared_gate);
+        out.banks.shared_up   = bank(shared_up);
+        out.banks.shared_down = bank(shared_down);
+        out.router        = tensor(w.router);
+        out.shared_gate   = tensor(w.shared_score);
+        out.top_k         = std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok;
+        out.banks.experts = static_cast<std::int32_t>(gate.size());
+        out.banks.device_resident = true;
+        return out;
+    }
+
     FfnParameters ffn(const std::variant<DenseWeights, MoeWeights>& w) const {
         if (const auto* d = std::get_if<DenseWeights>(&w)) { return dense(*d); }
         const auto& moe = std::get<MoeWeights>(w);
         if (std::get<MoeConfig>(model_.config().text.ffn).num_experts_per_tok != 8) {
             throw std::invalid_argument("SparseMoe implements top-8 routing");
         }
+        // Experts stored as GGUF blocks run a different Op over a different representation, so
+        // they are prepared before the native path rather than inside it.
+        if (auto gguf = gguf_moe(moe)) { return *gguf; }
         if (moe.delivery_layer) {
             const auto& source = model_.expert_sources().layers.at(*moe.delivery_layer);
             const std::array router{model_.input(moe.router), model_.input(moe.shared_score)};
@@ -550,16 +622,16 @@ public:
         // A bank whose parts share no contiguous parent -- GGUF parts of different block types, or
         // mixed formats such as Q8 K/V beside BF16 Q/gate -- has no packed form, and the dense
         // rows below serve alone.
+        // fork: a GGUF-blocks MoE MTP splits query/gate and key/value, exactly the case the fork's
+        // MTP builder serves with dense rows. Which architectures reach that is not this
+        // function's business: the Op projects each row on its own, whatever produced it.
         const bool packable = ops::joins(inputs);
-        if (!packable && model_.config().text.architecture != Architecture::Qwen3_5) {
-            throw std::invalid_argument("MTP attention weights share no contiguous parent");
-        }
         if (packable) {
             out.projection.packed = ops::prepare_linear_weight(inputs);
             nvfp4_w4a16_route(out.projection.packed, 14336, 5120);
             nvfp4_int8_route(out.projection.packed, 14336, 5120);
         }
-        if (model_.config().text.architecture == Architecture::Qwen3_5) {
+        if (!packable || model_.config().text.architecture == Architecture::Qwen3_5) {
             out.projection.rows = {linear(a.query), linear(a.key), linear(a.gate), linear(a.value)};
         }
         out.query_norm  = tensor(a.query_norm);
@@ -676,12 +748,14 @@ public:
 
 private:
     const Model& model_;
+    // fork: the GGUF-blocks MoE's base-pointer tables outlive this builder in Parameters.
+    std::vector<DeviceBuffer>& tables_;
 };
 
 } // namespace
 
 Parameters::Parameters(const Model& source) : model(source) {
-    const Prepare prepare(model);
+    const Prepare prepare(model, expert_tables);
     const auto& w        = model.weights();
     text.token_embedding = native_weight(model.weight(w.text.token_embedding).view);
     text.output_head        = prepare.head(w.text.output_head_use);

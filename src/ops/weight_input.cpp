@@ -207,7 +207,9 @@ ProjectionWeights input_projection(std::span<const WeightInput, 4> inputs, bool 
     const bool share = dense_share || attention_share || whole_pieces;
     require(dense || moe || share, "input projection: unsupported logical projection geometry");
     if (std::any_of(inputs.begin(), inputs.end(), gguf_parent) || share) {
-        require(dense || share, "input projection: GGUF parts need the dense geometry");
+        // fork: the GGUF branch lays the parts out from the row counts it reads, so it needs an
+        // admitted geometry (dense or MoE), not the dense one specifically.
+        require(dense || moe || share, "input projection: GGUF parts need an admitted geometry");
         const auto q = static_cast<std::int32_t>(matrix(inputs[0])[0]);
         const auto k = static_cast<std::int32_t>(matrix(inputs[1])[0]);
         if (attention) {

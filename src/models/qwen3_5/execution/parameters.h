@@ -1,7 +1,9 @@
 #pragma once
 
+#include "core/device_buffer.h"
 #include "core/qtype.h"
 #include "models/qwen3_5/model.h"
+#include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/weight_input.h"
 
 #include <array>
@@ -57,8 +59,21 @@ struct MoeShareParameters {
     ops::SparseMoeShare share;
 };
 
+// The fork's GGUF-blocks MoE: routed experts stay in their exporter blocks (base-pointer banks
+// read by moe_experts_gguf), which is what artifacts converted with the fork's
+// `qwen3_6_35b_a3b_gguf` recipe carry. Kept beside the native forms, never instead of them.
+struct GgufMoeParameters {
+    ops::GgufMoeWeights banks;
+    // BF16 [hidden, experts] and BF16 [hidden].
+    Tensor router;
+    Tensor shared_gate;
+    // Experts a token selects: the router Op's ids and weights are [top_k, tokens].
+    std::int32_t top_k = 0;
+};
+
 using FfnParameters =
-    std::variant<DenseParameters, ops::SparseMoeWeights, StreamedMoeParameters, MoeShareParameters>;
+    std::variant<DenseParameters, ops::SparseMoeWeights, StreamedMoeParameters, MoeShareParameters,
+                 GgufMoeParameters>;
 
 struct AttentionParameters {
     ops::ProjectionWeights projection;
@@ -239,6 +254,9 @@ public:
     std::optional<ProposalParameters> proposal;
     // --spec dspine: the standalone drafter's operands (Model::dspine()); null otherwise.
     const dspine::Model* dspine = nullptr;
+    // Device arrays of expert base pointers a GgufMoeParameters' banks name; owned here so they
+    // outlive the parameters that point into them. Empty unless a GGUF-blocks MoE loaded.
+    std::vector<DeviceBuffer> expert_tables;
 };
 
 } // namespace ninfer::models::qwen3_5::execution

@@ -5,10 +5,13 @@
 
 #include "core/layout.h"
 #include "core/qtype.h"
+#include "ninfer/ops/cast.h"
 #include "ninfer/ops/hadamard_transform.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_add.h"
 #include "ninfer/ops/linear_swiglu.h"
+#include "ninfer/ops/moe_route.h"
+#include "ninfer/ops/moe_route_gguf.h"
 #include "ninfer/ops/residual_add.h"
 #include "ninfer/ops/silu_mul.h"
 
@@ -72,6 +75,18 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
                                 std::int32_t last, bool mtp, bool verify, bool wide_verification,
                                 bool partial) {
     if (first <= 0 || last < first) { throw std::invalid_argument("FFN: invalid column interval"); }
+    if (const auto* gguf = std::get_if<GgufMoeParameters>(&parameters)) {
+        // fork: the router's ids, weights and shared gate, the experts' transient capacity, the
+        // FP32 expert result and the BF16 copy the residual add takes. Sized for the interval's
+        // high end because neither Op takes a range.
+        const std::size_t tokens = static_cast<std::size_t>(last);
+        const std::size_t pairs  = tokens * static_cast<std::size_t>(gguf->top_k);
+        return ops::moe_route_gguf_workspace_bytes(last, gguf->banks.experts) +
+               ops::moe_experts_gguf_workspace_bytes(last) +
+               pairs * sizeof(std::int32_t) + pairs * sizeof(float) + tokens * sizeof(float) +
+               tokens * static_cast<std::size_t>(gguf->router.ne[0]) *
+                   (sizeof(float) + sizeof(std::uint16_t));
+    }
     if (const auto* streamed = std::get_if<StreamedMoeParameters>(&parameters)) {
         std::size_t bytes = 0;
         for (const std::int32_t tokens : {first, last}) {
@@ -177,6 +192,29 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
          const InputNorm* input_norm, Tensor* partial) {
     auto scope         = workspace.scope();
     const auto columns = hidden.ne[1];
+    if (const auto* gguf = std::get_if<GgufMoeParameters>(&parameters)) {
+        if (input_norm != nullptr || partial != nullptr || experts != nullptr) {
+            throw std::invalid_argument(
+                "FFN: the GGUF-blocks MoE takes no folded norm, share or native expert runtime");
+        }
+        // fork: the expert Op writes FP32 and the residual is BF16, so the sum takes a cast.
+        const auto storage = workspace.alloc_bytes(ffn_workspace_bytes(parameters, columns, columns));
+        WorkspaceArena scratch(storage);
+        const std::int32_t rows  = gguf->router.ne[0];
+        const std::int32_t top_k = gguf->top_k;
+        Tensor ids     = scratch.alloc(DType::I32, {top_k, columns});
+        Tensor weights = scratch.alloc(DType::FP32, {top_k, columns});
+        Tensor shared  = scratch.alloc(DType::FP32, {columns});
+        ops::moe_route_gguf(hidden, gguf->router, gguf->shared_gate, scratch, ids, weights,
+                            shared, stream);
+        Tensor expert_rows = scratch.alloc(DType::FP32, {rows, columns});
+        ops::moe_experts_gguf(hidden, ids, weights, shared, gguf->banks, scratch, expert_rows,
+                              stream);
+        Tensor bf16 = scratch.alloc(DType::BF16, {rows, columns});
+        ops::cast_fp32_to_bf16(expert_rows, bf16, stream);
+        ops::residual_add(bf16, residual, stream);
+        return;
+    }
     if (input_norm != nullptr) {
         // Only the composition at the bottom of this function folds the norm, so a caller that hands
         // an un-normed row to any other path must not be answered.
