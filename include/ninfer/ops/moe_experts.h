@@ -84,9 +84,6 @@ struct GgufMoeWeights {
     GgufExpertTable shared_gate, shared_up, shared_down;
     // Entries of the routed tables: 512, or the 256 an expert-pruned release keeps.
     std::int32_t experts = 512;
-    // fork: each expert's own width (the rows of one expert's gate and of its down), which selects
-    // the native-bank Op's geometry. Upstream's Edge0 Op ignores it.
-    std::int32_t width = 640;
     // Every entry in device memory, zeros past each down bank (see above); required of a call of
     // more than eight tokens.
     bool device_resident = false;
@@ -100,6 +97,9 @@ struct GgufMoeWeights {
     bool iq1m_matrix = true;
     // Device FP32 [experts, 3]: gate/up before SwiGLU, down after its product; null means ones.
     const float* expert_scales = nullptr;
+    // fork: each expert's own width (the rows of one expert's gate and of its down), which selects
+    // the native-bank Op's geometry. Last so every positional initialiser keeps its meaning.
+    std::int32_t width = 640;
 };
 
 // `scaled` is true when any call using the arena has a non-null expert scale table.
