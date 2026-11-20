@@ -13,7 +13,7 @@ state_file = "/root/ninfer-lab/panel-state.json"
 
 [ninfer]
 # Binary built from this checkout. `git describe` gives the version.
-binary = "/root/ninfer-port/build/apps/ninfer-serve"
+binary = "/root/ninfer-all/build-sm86/apps/ninfer-serve"
 # Repo compiled into that binary: the rev is stored with each registry run,
 # to compare a baseline against a fix.
 repo = "/root/ninfer-all"
