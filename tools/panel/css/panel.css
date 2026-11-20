@@ -1,0 +1,744 @@
+:root{
+  --bg:#0b0f17; --bg-subtle:#101622; --panel:#141c2b; --panel2:#1a2436; --panel3:#202d42;
+  --line:#223048; --line-subtle:#192335; --line-active:var(--teal);
+  --text:#f0f6fc; --text-muted:#94a3b8; --dim:#73849e; --dimmer:#7f92b2;
+  /* --dimmer paints tertiary text; at #4b5a70 it sat at 2.7:1 on --bg. This
+     value clears 4.5:1 on every panel background (5.9 on --bg, 4.9 on --panel2). */
+  /* Default theme: the house steel-blue accent. Categories carry their own
+     colour again (--purple/--blue/--cyan below); green, amber and red stay
+     reserved for state. Themes override these variables in the blocks at the
+     end of this file: they touch colour only, never layout. */
+  --teal:#38bdf8; --teal-glow:rgba(56,189,248,0.18); --teal-dark:#0284c7;
+  --amber:#fbbf24; --red:#f87171; --green:#34d399; --green-glow:rgba(52,211,153,0.18);
+  --purple:#a78bfa; --blue:#60a5fa; --cyan:#22d3ee;
+  /* Segments of the residency band: where a model's bytes actually live. */
+  --res-device:var(--teal); --res-host:#4b6478; --res-disk:#33414f;
+  --mono:ui-monospace,"JetBrains Mono","SF Mono",Menlo,Consolas,monospace;
+  --sans:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;
+  --radius:10px; --radius-sm:6px; --radius-lg:14px;
+  --shadow-sm:0 2px 6px rgba(0,0,0,0.25);
+  --shadow-md:0 6px 18px rgba(0,0,0,0.35);
+  --shadow-glow:0 0 18px var(--teal-glow);
+}
+*{box-sizing:border-box}
+/* The sidebar is fixed, so the offset belongs on the body: #main is a sibling
+   of .topwrap, and a margin on one wrapper would not reach it. */
+body{margin:0;background:var(--bg);color:var(--text);font:13.5px/1.55 var(--sans);
+  -webkit-font-smoothing:antialiased;min-height:100vh;padding-left:214px}
+
+header{display:flex;align-items:center;gap:18px;padding:10px 24px;
+  background:var(--bg);border-bottom:1px solid var(--line-subtle);
+  position:sticky;top:0;z-index:20}
+.brand{display:flex;align-items:center;gap:10px}
+.brand-logo{width:28px;height:28px;border-radius:7px;background:var(--teal-dark);
+  display:flex;align-items:center;justify-content:center}
+.brand-logo svg{width:18px;height:18px;fill:none;stroke:#fff;stroke-width:2}
+h1{font-size:15px;font-weight:700;margin:0;letter-spacing:.4px;color:#fff;display:flex;align-items:center;gap:8px}
+.badge-version{font:600 10.5px var(--mono);padding:2px 7px;border-radius:12px;
+  background:color-mix(in srgb,var(--teal) 10%,transparent);color:var(--teal);
+  border:1px solid color-mix(in srgb,var(--teal) 28%,transparent)}
+.sub{color:var(--dim);font:12px var(--mono);flex:none;white-space:nowrap}
+
+/* The header owns the machine; the rail below owns the engine. These chips are
+   the "what is the box doing right now" strip: one die per GPU with its real
+   VRAM floor, then RAM and CPU load. */
+.hchips{display:flex;gap:8px;align-items:center;margin-left:2px;flex:none}
+.hchip{display:flex;align-items:center;gap:6px;padding:3px 9px;border-radius:7px;flex:none;white-space:nowrap;
+  background:var(--bg-subtle);border:1px solid var(--line-subtle);font:11px var(--mono);cursor:default;
+  height:38px}
+.hchip .k{color:var(--dim);font-weight:600;letter-spacing:.3px}
+.hchip .nm{color:var(--text-muted);font-weight:600}
+.hchip .gauge{width:66px;height:6px;border-radius:2px;background:rgba(255,255,255,.06);overflow:hidden;flex:none}
+.hchip .gauge i{display:block;height:100%;transition:width .4s}
+.hchip .v{color:#fff;font-weight:600;font-variant-numeric:tabular-nums}
+.hchip .d{color:var(--dim);font-variant-numeric:tabular-nums}
+.hchip.hot{border-color:color-mix(in srgb,var(--red) 45%,transparent)}
+
+/* A GPU drawn as a die: the track is the card's whole VRAM, cut every eighth, so
+   the reading is a floor with a scale rather than a vague bar. The two lines
+   answer the two questions — how full, and how hard it is working. */
+.die{display:flex;flex-direction:column;gap:3px;flex:none;min-width:176px;
+  padding:4px 9px 5px;border-radius:7px;background:var(--bg-subtle);
+  border:1px solid var(--line-subtle);cursor:default}
+.die.hot{border-color:color-mix(in srgb,var(--red) 45%,transparent)}
+.die-hd{display:flex;align-items:baseline;gap:6px;font:10px var(--mono);line-height:1.1;white-space:nowrap}
+.die-hd b{color:var(--text);font-weight:700;letter-spacing:.3px}
+.die-hd .nm{color:var(--dim);overflow:hidden;text-overflow:ellipsis}
+.die-hd .u{margin-left:auto;color:var(--text-muted);font-weight:600;font-variant-numeric:tabular-nums}
+.die-body{display:flex;align-items:center;gap:7px}
+.die-track{position:relative;width:96px;height:8px;border-radius:2px;overflow:hidden;
+  background:rgba(255,255,255,.06);flex:none}
+.die-track i{display:block;height:100%;transition:width .4s}
+/* The cut lines make the track read as memory, not as a progress bar. */
+.die-track::after{content:"";position:absolute;inset:0;pointer-events:none;
+  background:repeating-linear-gradient(90deg,transparent 0 calc(12.5% - 1px),
+    var(--bg-subtle) calc(12.5% - 1px) 12.5%)}
+.die-num{font:600 11px var(--mono);font-variant-numeric:tabular-nums;color:var(--text)}
+.die-num small{color:var(--dim);font-weight:400}
+.die-ft{display:flex;gap:9px;font:10px var(--mono);color:var(--dim);font-variant-numeric:tabular-nums}
+/* Narrow window: the card name and the secondary readings go, the die stays. */
+@media (max-width:1250px){ .hchip .d{display:none} .die-ft{display:none} .die{min-width:0} }
+@media (max-width:1000px){ .hchip .nm{display:none} .die-hd .nm{display:none} }
+
+/* Tabs estilizadas con micro-indicador */
+nav{display:flex;gap:6px;margin-left:auto;background:var(--bg-subtle);padding:3px;border-radius:9px;border:1px solid var(--line-subtle)}
+nav button{background:transparent;border:none;color:var(--dim);font:500 12.5px var(--sans);padding:7px 15px;
+  cursor:pointer;border-radius:7px;transition:color .12s,background .12s;display:flex;align-items:center;gap:7px}
+nav button:hover{color:var(--text);background:rgba(255,255,255,0.04)}
+nav button.active{background:var(--panel2);color:#fff;font-weight:600;box-shadow:var(--shadow-sm);border:1px solid var(--line)}
+
+main{max-width:1560px;margin:0 auto;padding:20px 24px 60px}
+.pg{display:none;animation:fadeIn .2s ease-out}
+.subpg{display:none}
+.subpg.active{display:block}
+
+/* The left column: identity, sections, versions. The header beside it carries
+   only live machine state, which is why it has room for it. */
+.sidenav{position:fixed;left:0;top:0;bottom:0;width:214px;z-index:30;display:flex;flex-direction:column;
+  background:var(--bg-subtle);border-right:1px solid var(--line-subtle);padding:14px 10px 10px}
+.sidenav .brand{padding:2px 8px 14px}
+.sidenav nav{display:flex;flex-direction:column;gap:2px;margin:0;background:none;border:none;padding:0;gap:2px}
+.sidenav nav button{width:100%;justify-content:flex-start;text-align:left;border:1px solid transparent}
+.sidenav nav button.active{background:color-mix(in srgb,var(--teal) 10%,transparent);border-color:var(--line);color:#fff}
+.caret{margin-left:auto;display:flex;transition:transform .15s}
+button.grouped .caret{transform:rotate(-90deg)}
+.subnav{display:flex;flex-direction:column;gap:1px;margin:2px 0 6px 20px;padding-left:11px;
+  border-left:1px solid var(--line-subtle)}
+.subnav[hidden]{display:none !important}
+.subnav button{background:transparent;border:none;color:var(--dim);font:500 11.5px var(--sans);
+  padding:6px 10px;text-align:left;border-radius:6px;cursor:pointer}
+.subnav button:hover{color:var(--text);background:rgba(255,255,255,.04)}
+.subnav button.active{color:var(--teal);background:color-mix(in srgb,var(--teal) 10%,transparent);font-weight:600}
+.sidenav-foot{margin-top:auto;padding:10px 8px 0;border-top:1px solid var(--line-subtle)}
+.pg.active{display:block}
+@keyframes fadeIn{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
+
+/* Strip superior de salud */
+.strip{display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;
+  background:linear-gradient(180deg,var(--panel) 0%,var(--panel2) 100%);
+  border:1px solid var(--line);border-radius:var(--radius);
+  padding:10px 18px;margin-bottom:18px;font:12px var(--mono);box-shadow:var(--shadow-sm)}
+.strip-item{display:flex;align-items:center;gap:7px}
+.strip b{font-weight:600;font-size:12.5px;color:#fff}
+.strip .k{color:var(--text-muted);font-weight:400}
+.dot{width:7.5px;height:7.5px;border-radius:50%;display:inline-block;position:relative}
+.ok{background:var(--green);box-shadow:0 0 8px var(--green)}
+.bad{background:var(--red);box-shadow:0 0 8px var(--red)}
+.warn{background:var(--amber);box-shadow:0 0 8px var(--amber)}
+.dot.pulse::after{content:'';position:absolute;inset:-3px;border-radius:50%;border:1.5px solid var(--green);
+  animation:dotPulse 1.8s infinite}
+@keyframes dotPulse{0%{transform:scale(0.8);opacity:1}100%{transform:scale(2.2);opacity:0}}
+
+/* Section containers */
+section{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius-lg);
+  margin-bottom:18px;overflow:hidden;box-shadow:var(--shadow-sm);transition:border-color .2s}
+section:hover{border-color:color-mix(in srgb,var(--teal) 22%,var(--line))}
+.sechead{display:flex;align-items:center;gap:12px;padding:12px 18px;flex-wrap:wrap;
+  border-bottom:1px solid var(--line);background:linear-gradient(180deg,var(--panel2) 0%,var(--panel) 100%)}
+.sechead h2{font-size:12px;font-weight:700;margin:0;text-transform:uppercase;letter-spacing:1px;
+  color:#fff;display:flex;align-items:center;gap:8px}
+.sechead .spacer{flex:1}
+.sechead .note{color:var(--dim);font:11.5px var(--mono)}
+
+/* Botones y Controles */
+button{background:var(--panel2);color:var(--text);border:1px solid var(--line);
+  border-radius:var(--radius-sm);padding:6px 13px;cursor:pointer;font:500 12px var(--sans);
+  transition:color .12s,border-color .12s,background .12s;display:inline-flex;align-items:center;gap:6px;justify-content:center}
+button:hover:not(:disabled){border-color:var(--teal);color:#fff;background:var(--panel3)}
+button:active:not(:disabled){background:var(--panel3)}
+button:disabled{opacity:.4;cursor:not-allowed}
+button.primary{background:var(--teal-dark);color:#fff;border-color:var(--teal);font-weight:600}
+button.primary:hover:not(:disabled){background:var(--teal-dark);border-color:var(--teal);color:#fff;filter:brightness(1.12)}
+button.danger{color:var(--red);border-color:color-mix(in srgb,var(--red) 35%,transparent);background:color-mix(in srgb,var(--red) 6%,transparent)}
+button.danger:hover:not(:disabled){background:color-mix(in srgb,var(--red) 16%,transparent);border-color:var(--red);color:#fff}
+select,input{background:var(--bg-subtle);color:var(--text);border:1px solid var(--line);
+  border-radius:var(--radius-sm);padding:6px 10px;font:12px var(--sans);transition:border-color .12s,box-shadow .12s;outline:none}
+select:focus,input:focus{border-color:var(--teal);box-shadow:0 0 0 2px var(--teal-glow)}
+label.f{display:flex;flex-direction:column;gap:5px;font-size:10.5px;font-weight:600;color:var(--text-muted);
+  text-transform:uppercase;letter-spacing:.7px}
+
+form.run{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end;padding:16px 18px;background:var(--bg-subtle);border-bottom:1px solid var(--line)}
+form.run .grow{flex:1;min-width:160px}
+form.run label.f input,form.run label.f select{width:100%}
+
+/* Recipe form: one flag per row, label left, control right. A switch for the
+   booleans, because a textbox for a boolean invites three spellings of "on". */
+.flag-row{display:flex;align-items:center;gap:8px;padding:2px 0;min-width:0}
+.flag-name{font:11.5px var(--mono);color:var(--text-muted);flex:0 1 45%;min-width:0;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap;cursor:help}
+/* A flag carrying a value someone chose, as opposed to a field left at its
+   built-in default: name, dot and control all take the colour, so a set flag
+   reads as one unit against the grey defaults. Deliberately not the teal of the
+   group headings, which would read as more headings. */
+.flag-row.custom .flag-name{color:var(--purple);font-weight:600}
+.flag-row.custom .flag-name::before{content:"";display:inline-block;width:4px;height:4px;
+  border-radius:50%;background:var(--purple);margin-right:5px;vertical-align:middle}
+.flag-row.custom input[data-flag],.flag-row.custom select[data-flag]{
+  border-color:color-mix(in srgb,var(--purple) 55%,var(--line));color:var(--purple)}
+
+.flag-row input[data-flag],.flag-row select[data-flag]{flex:1;min-width:0;font:11.5px var(--mono);
+  padding:3px 7px;background:var(--panel2);border:1px solid var(--line);
+  border-radius:var(--radius-sm);color:var(--text)}
+.flag-row input[data-flag]:focus,.flag-row select[data-flag]:focus{outline:none;border-color:var(--teal)}
+.sw{display:flex;align-items:center;gap:6px;cursor:pointer;flex:none;margin-left:auto}
+.sw input{position:absolute;opacity:0;width:0;height:0}
+.sw i{width:26px;height:14px;border-radius:7px;background:var(--line);position:relative;
+  transition:background .15s;flex:none}
+.sw i::after{content:"";position:absolute;top:2px;left:2px;width:10px;height:10px;border-radius:50%;
+  background:var(--dimmer);transition:transform .15s,background .15s}
+.sw input:checked + i{background:color-mix(in srgb,var(--teal) 26%,transparent)}
+.sw input:checked + i::after{transform:translateX(12px);background:var(--teal)}
+.sw input:focus-visible + i{outline:2px solid var(--teal);outline-offset:2px}
+.sw-s{font:10.5px var(--mono);color:var(--dimmer);width:24px}
+.sw input:checked ~ .sw-s{color:var(--teal)}
+
+.flag-row.custom .sw-s{color:var(--purple)}
+.flag-row.custom .sw input:checked ~ .sw-s{color:var(--purple);font-weight:600}
+.two{display:grid;grid-template-columns:1.6fr 1fr;gap:16px}
+.two>div,.two>section{min-width:0}
+@media(max-width:1100px){.two{grid-template-columns:1fr}}
+
+/* Tablas avanzadas */
+table{width:100%;border-collapse:collapse;font:12px var(--mono)}
+th{text-align:right;padding:8px 12px;color:var(--text-muted);font-weight:600;font-size:10px;
+  text-transform:uppercase;letter-spacing:.6px;cursor:pointer;user-select:none;
+  border-bottom:1px solid var(--line);white-space:nowrap;position:sticky;top:0;background:var(--panel2);z-index:2}
+th:first-child,th.l{text-align:left}
+th:hover{color:var(--teal);background:var(--panel3)}
+th .arrow{color:var(--teal);font-size:10px;margin-left:3px}
+td{padding:8px 12px;text-align:right;border-bottom:1px solid var(--line-subtle);white-space:nowrap;transition:background .12s}
+td.l{text-align:left}
+tr.run:hover td{background:color-mix(in srgb,var(--teal) 6%,transparent)}
+tr.run{cursor:pointer}
+tr.run.selected td{background:color-mix(in srgb,var(--teal) 12%,transparent);border-color:color-mix(in srgb,var(--teal) 30%,transparent)}
+.muted{color:var(--dimmer)}
+
+/* One pill shape. Which spec backend a run used is written in the pill, not
+   colour-coded: colour is reserved for state. */
+.pill{display:inline-flex;align-items:center;padding:2px 8px;border-radius:12px;font:600 10.5px var(--mono);
+  border:1px solid var(--line);color:var(--dim)}
+/* The row the rest of the page is describing. */
+/* Engine/spec/category pills take their colour from the identity map, not from
+   state: ninfer blue, llama amber, mtp green, dflash2 purple, text blue,
+   vision cyan, dflash amber. The mono theme recolours the identity variables
+   to one grey, so these rules still resolve there. */
+.pill.ninfer{border-color:color-mix(in srgb,var(--blue) 35%,transparent);color:var(--blue);background:color-mix(in srgb,var(--blue) 8%,transparent)}
+.pill.llama{border-color:color-mix(in srgb,var(--amber) 35%,transparent);color:var(--amber);background:color-mix(in srgb,var(--amber) 8%,transparent)}
+.pill.mtp{border-color:color-mix(in srgb,var(--green) 35%,transparent);color:var(--green);background:color-mix(in srgb,var(--green) 8%,transparent)}
+.pill.dflash2{border-color:color-mix(in srgb,var(--purple) 35%,transparent);color:var(--purple);background:color-mix(in srgb,var(--purple) 8%,transparent)}
+.pill.text{border-color:color-mix(in srgb,var(--blue) 35%,transparent);color:var(--blue);background:color-mix(in srgb,var(--blue) 8%,transparent)}
+.pill.vision{border-color:color-mix(in srgb,var(--cyan) 35%,transparent);color:var(--cyan);background:color-mix(in srgb,var(--cyan) 8%,transparent)}
+.pill.dflash{border-color:color-mix(in srgb,var(--amber) 35%,transparent);color:var(--amber);background:color-mix(in srgb,var(--amber) 8%,transparent)}
+.pill.on{border-color:color-mix(in srgb,var(--teal) 50%,transparent);color:var(--teal);background:color-mix(in srgb,var(--teal) 12%,transparent)}
+
+/* ── Fit: the memory budget as one bar ────────────────────────────────────
+   Segments are inline-styled from the palette, so the bar and the legend under
+   it always carry the same colours. */
+.stack{display:flex;height:14px;border-radius:7px;overflow:hidden;margin-top:18px;position:relative;
+  background:rgba(255,255,255,0.05);border:1px solid var(--line-subtle)}
+.stack i{display:block;height:100%;transition:width .4s}
+.stack i + i{box-shadow:-1px 0 0 var(--panel)}
+/* Where the budget ends, once the total has passed it. */
+.stack-line{position:absolute;top:0;bottom:0;width:2px;background:var(--red);
+  box-shadow:0 0 6px var(--red);z-index:2}
+.stack-legend{display:flex;flex-wrap:wrap;gap:6px 18px;margin-top:10px;font:11.5px var(--mono);
+  color:var(--dim)}
+.stack-legend span{display:inline-flex;align-items:center;gap:6px}
+.stack-legend b{width:9px;height:9px;border-radius:2px;flex:none}
+.stack-legend i{font-style:normal;color:var(--text-muted)}
+.warn-msg{background:rgba(40,28,8,0.85);border:1px solid color-mix(in srgb,var(--amber) 40%,transparent);color:var(--amber);
+  padding:12px 16px;border-radius:var(--radius);margin-bottom:14px;font-size:12.5px;
+  line-height:1.55;white-space:normal;box-shadow:0 2px 10px color-mix(in srgb,var(--amber) 12%,transparent)}
+.warn-msg code{background:color-mix(in srgb,var(--amber) 15%,transparent);padding:2px 6px;border-radius:4px;color:#fff}
+
+/* Ranking gate and surface gap: the same semantic language as the registry's
+   ENGINE/SPEC pills; red for a miss (an engine defect), bone-white for a gate.
+   The .badge-version colours are deliberately not reused. */
+.pill.gap{border-color:color-mix(in srgb,var(--red) 45%,transparent);color:var(--red);background:color-mix(in srgb,var(--red) 10%,transparent)}
+/* gap: the space between the label and its count is a text node, and this pill is
+   inline-flex, so that space is an anonymous flex item the browser drops.
+   box-shadow: the `ok` modifier is also the status-dot class, whose 8px glow the
+   dot's own rule adds; the pill overrides its background but would inherit the glow. */
+.pill.gate{border-color:var(--line);color:var(--text-muted);background:transparent;cursor:help;
+  gap:7px;padding:5px 11px;box-shadow:none}
+.pill.gate.ok{border-color:color-mix(in srgb,var(--green) 45%,transparent);color:var(--green);background:color-mix(in srgb,var(--green) 10%,transparent)}
+.pill.gate.fail{border-color:color-mix(in srgb,var(--red) 45%,transparent);color:var(--red);background:color-mix(in srgb,var(--red) 10%,transparent)}
+.pill.gate .dim{color:inherit;opacity:.75}
+/* Artifact line above the recipe form: name, then a whisper, then the pills. */
+#r-recipe{display:flex;align-items:center;flex-wrap:wrap}
+.art-name{font:600 12.5px var(--mono);color:var(--text)}
+.art-label{font:10.5px var(--sans);color:var(--dim);text-transform:uppercase;
+  letter-spacing:.7px;margin:0 2px 0 9px}
+
+/* Detalle expandido de fila */
+tr.detail td{background:rgba(16,22,34,0.95);cursor:default;padding:0;border-bottom:1px solid var(--line);
+  white-space:normal;position:sticky;left:0}
+.detailbox{padding:16px 20px;display:grid;gap:16px 24px;
+  grid-template-columns:repeat(auto-fit,minmax(240px,1fr));align-items:start;
+  width:min(1100px, calc(100vw - 80px))}
+.dgroup{min-width:0;background:var(--panel2);border:1px solid var(--line-subtle);border-radius:var(--radius-sm);padding:12px 14px}
+.dgroup h4{margin:0 0 10px;font-size:10.5px;text-transform:uppercase;letter-spacing:.8px;
+  color:var(--teal);font-weight:700}
+.kv{display:grid;grid-template-columns:minmax(120px,auto) 1fr;gap:4px 14px;font:11.5px var(--mono)}
+.kv dt{color:var(--dim);white-space:nowrap}
+.kv dd{margin:0;min-width:0;word-break:break-word;color:var(--text)}
+pre{margin:0;background:#070a0f;border:1px solid var(--line-subtle);border-radius:var(--radius-sm);
+  padding:10px 12px;font:11px var(--mono);overflow-x:auto;color:#cbd5e1;white-space:pre-wrap;
+  word-break:break-all}
+.hist{display:flex;gap:6px;align-items:flex-end;height:48px;margin-top:14px;background:#070a0f;padding:6px;border-radius:4px}
+.hist div{flex:1;background:linear-gradient(180deg,var(--teal) 0%,var(--teal-dark) 100%);border-radius:3px 3px 0 0;min-height:2px;position:relative}
+.hist span{position:absolute;bottom:-18px;left:0;right:0;text-align:center;font:9.5px var(--mono);color:var(--dim)}
+
+/* Alertas y Notificaciones */
+.live{background:color-mix(in srgb,var(--green) 7%,var(--panel));border:1px solid color-mix(in srgb,var(--green) 30%,transparent);box-shadow:0 0 14px var(--green-glow)}
+.live .bar{height:6px;background:color-mix(in srgb,var(--green) 12%,var(--bg));border-radius:3px;overflow:hidden;margin:8px 0}
+.live .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--green),var(--teal));width:0;transition:width .4s}
+.err{background:color-mix(in srgb,var(--red) 8%,var(--panel));border:1px solid color-mix(in srgb,var(--red) 40%,transparent);color:#fca5a5;padding:12px 16px;
+  border-radius:var(--radius);margin-bottom:16px;font-size:12.5px;box-shadow:0 2px 10px color-mix(in srgb,var(--red) 15%,transparent)}
+.err code{background:color-mix(in srgb,var(--red) 15%,transparent);padding:2px 6px;border-radius:4px;color:#fff}
+.ok-msg{background:color-mix(in srgb,var(--green) 8%,var(--panel));border:1px solid color-mix(in srgb,var(--green) 40%,transparent);color:var(--green);padding:12px 16px;
+  border-radius:var(--radius);margin-bottom:16px;font-size:12.5px;box-shadow:0 2px 10px var(--green-glow)}
+.ok-msg code{background:color-mix(in srgb,var(--green) 15%,transparent);padding:2px 6px;border-radius:4px;color:#fff}
+.empty{padding:36px 24px;text-align:center;color:var(--dim);font-size:13px}
+.empty b{display:block;color:var(--text);font-size:14.5px;margin-bottom:6px}
+.empty .hint{font-size:12px;margin-top:10px;color:var(--dim)}
+.empty .hint code{background:var(--panel2);padding:2px 7px;border-radius:4px;font:11.5px var(--mono);color:var(--teal)}
+
+/* KPI Metric Tiles */
+.tiles{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(160px,1fr))}
+.tile{background:linear-gradient(180deg,var(--panel2) 0%,var(--panel) 100%);border:1px solid var(--line);
+  border-radius:var(--radius);padding:12px 14px;min-width:0;position:relative;overflow:hidden;transition:all .18s ease}
+.tile:hover{border-color:color-mix(in srgb,var(--teal) 35%,transparent)}
+.tile .k{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.8px;color:var(--text-muted);display:flex;align-items:center;justify-content:space-between}
+.tile .v{font:700 22px var(--mono);margin-top:4px;letter-spacing:-.5px;color:#fff}
+.tile .s{font:11px var(--mono);color:var(--dim);margin-top:2px}
+.tile .s.pct{color:var(--text-muted);font-weight:600}
+.tile .bar{height:4px;background:rgba(255,255,255,0.06);border-radius:2px;margin-top:8px;overflow:hidden}
+.tile .bar i{display:block;height:100%;background:linear-gradient(90deg,var(--teal-dark),var(--teal));transition:width .5s}
+.tile.warn .bar i{background:linear-gradient(90deg,#d97706,var(--amber))}
+.tile.bad .bar i{background:linear-gradient(90deg,#b91c1c,var(--red))}
+
+/* Paged KV Slots Strip */
+.slots-strip{background:var(--bg-subtle);border:1px solid var(--line);border-radius:var(--radius);padding:14px;margin-top:14px}
+.slots-strip-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font:11.5px var(--mono)}
+.slots-strip-head b{color:#fff;font-size:12px;display:flex;align-items:center;gap:6px}
+.slots-grid{display:grid;grid-template-columns:repeat(8,1fr);gap:8px}
+@media(max-width:900px){.slots-grid{grid-template-columns:repeat(4,1fr)}}
+.slot-cell{background:var(--panel2);border:1px solid var(--line);border-radius:var(--radius-sm);padding:8px;font:11px var(--mono);text-align:center;transition:all .15s ease}
+.slot-cell.busy{background:color-mix(in srgb,var(--teal) 12%,transparent);border-color:var(--teal);box-shadow:0 0 10px var(--teal-glow)}
+.slot-cell.retained{background:color-mix(in srgb,var(--green) 8%,transparent);border-color:color-mix(in srgb,var(--green) 35%,transparent)}
+.slot-num{font-weight:700;color:var(--text-muted);font-size:10px;text-transform:uppercase}
+.slot-status{font-size:11.5px;font-weight:600;margin-top:2px}
+.slot-status.active{color:var(--teal)}
+.slot-status.cached{color:var(--green)}
+.slot-status.free{color:var(--dimmer)}
+.slot-meta{font-size:9.5px;color:var(--dim);margin-top:3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+
+/* Charts */
+.charts{display:grid;gap:14px;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));margin-top:14px}
+.chartbox{background:linear-gradient(180deg,var(--panel2) 0%,var(--panel) 100%);border:1px solid var(--line);
+  border-radius:var(--radius);padding:14px 16px;min-width:0;box-shadow:var(--shadow-sm)}
+.chartbox .k{font-size:10.5px;font-weight:700;text-transform:uppercase;letter-spacing:.8px;
+  color:var(--text-muted);margin-bottom:10px;display:flex;align-items:center;justify-content:space-between}
+.canvas-wrap{position:relative;height:180px}
+.canvas-wrap canvas{position:absolute;inset:0;width:100%;height:100%}
+.wins{display:flex;gap:5px;margin-bottom:10px}
+.wins button{padding:3px 9px;font-size:11px;border-radius:5px}
+.wins button.on{background:var(--teal);color:#06232a;border-color:var(--teal);font-weight:600}
+
+.pager{display:flex;gap:10px;align-items:center;padding:12px 18px;
+  border-top:1px solid var(--line);font:12px var(--mono);color:var(--dim);background:var(--bg-subtle)}
+
+/* Modal Comparador */
+.modal-backdrop{position:fixed;inset:0;background:rgba(0,0,0,0.72);z-index:50;
+  display:flex;align-items:center;justify-content:center;padding:20px;animation:fadeIn .15s ease}
+.modal-box{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius-lg);
+  max-width:960px;width:100%;max-height:90vh;overflow-y:auto;box-shadow:var(--shadow-md)}
+.modal-head{display:flex;align-items:center;justify-content:space-between;padding:14px 20px;
+  border-bottom:1px solid var(--line);background:var(--panel2)}
+.modal-head h3{margin:0;font-size:14px;color:#fff;display:flex;align-items:center;gap:8px}
+.modal-body{padding:20px}
+.compare-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.diff-up{color:var(--green);font-weight:700}
+.diff-down{color:var(--red);font-weight:700}
+.diff-eq{color:var(--dim);font-weight:600}
+
+/* Snippet Code Tabs en Endpoint */
+.code-tabs{display:flex;gap:4px;margin-bottom:8px;border-bottom:1px solid var(--line-subtle);padding-bottom:6px}
+.code-tab{background:transparent;border:none;color:var(--dim);font:600 11px var(--mono);padding:4px 10px;border-radius:4px;cursor:pointer}
+.code-tab.active{background:var(--panel3);color:var(--teal)}
+
+/* ── Rail fijo: header + rail comparten el sticky ─────────────────────── */.topwrap{position:sticky;top:0;z-index:20}
+.topwrap header{position:static}
+.rail{background:var(--bg-subtle);
+  border-bottom:1px solid var(--line-subtle);font:12px var(--mono);white-space:nowrap}
+.rail-row{display:flex;align-items:center;gap:18px;padding:0 24px;height:40px;overflow-x:auto}
+.rail-rows{display:flex;flex-direction:column}
+/* One line per loaded model: the same field set for every one, which is
+   what makes one line comparable to another. */
+.rail-model{display:flex;align-items:center;gap:16px;padding:0 24px;height:30px;
+  border-top:1px solid var(--line-subtle);color:var(--text-muted);overflow-x:auto}
+.rail-model .nm{color:#fff;font-weight:600;min-width:190px;
+  overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rail-model .dim2{color:var(--dimmer)}
+.rail-model button{padding:2px 8px;font-size:10.5px;flex:none}
+.rail-model .sep{color:var(--dimmer)}
+.rail .item{display:flex;align-items:center;gap:7px;flex:none}
+.rail .lbl{color:var(--text-muted);font-weight:700;font-size:10px;text-transform:uppercase;letter-spacing:.7px}
+.rail .val{color:#fff;font-variant-numeric:tabular-nums}
+.rail .val .dim{color:var(--dim)}
+/* Numbers must not jump when metrics refresh: the rail and the tiles all show
+   live figures. */
+.rail .val,.tile .v,.tile .s,td,.router-id,.router-art{font-variant-numeric:tabular-nums}
+/* Firefox and modern engines get their own thin scrollbar; webkit keeps .scroll-y's above. */
+.scroll-y,pre,.model-rows,.router-rows{scrollbar-width:thin;scrollbar-color:var(--line) transparent}
+.rail .push{flex:1}
+.gauge{width:100px;height:6px;border-radius:3px;background:rgba(255,255,255,0.07);overflow:hidden;flex:none}
+.gauge i{display:block;height:100%;background:var(--teal);transition:width .4s}
+.gauge.warn i{background:var(--amber)}
+.gauge.bad i{background:var(--red)}
+.dot.off,.dot.suspended{background:var(--dimmer);box-shadow:none}
+.sechead h2 .dot{margin-right:3px}
+
+/* ── Un recuadro por Engine en memoria ─────────────────────────────────── */
+.engine-cards{display:flex;flex-wrap:wrap;gap:12px;padding:0 18px 16px}
+.engine-card{flex:1 1 420px;min-width:0;border:1px solid var(--line-subtle);border-radius:var(--radius);
+  background:var(--panel2);overflow:hidden}
+.engine-card.off{opacity:.82;border-style:dashed}
+.ec-head{display:flex;align-items:center;gap:9px;padding:9px 14px;
+  border-bottom:1px solid var(--line-subtle);background:var(--bg-subtle)}
+.ec-head b{font:600 13px var(--mono);color:#fff}
+.ec-head .dot{position:relative}
+.ec-state{font:10.5px var(--mono);color:var(--dim);text-transform:uppercase;letter-spacing:.6px}
+.ec-head button{padding:3px 9px;font-size:11px}
+.ec-head .spacer{flex:1}
+.ec-metrics{display:flex;flex-wrap:wrap;gap:10px 24px;padding:12px 14px}
+.now-m .sub{display:block;font:10px var(--mono);color:var(--dimmer);margin-top:4px}
+
+/* ── The "now" band ────────────────────────────────────────────────────── */
+.now-metrics{display:flex;flex-wrap:wrap;gap:12px 28px;padding:14px 18px}
+.now-m{min-width:104px}
+.now-m .k{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.8px;color:var(--text-muted)}
+.now-m b{display:block;font:700 20px var(--mono);color:#fff;letter-spacing:-.5px;margin-top:3px}
+.now-m b small{font-size:11px;font-weight:500;color:var(--dim)}
+.now-m .progress{height:4px;background:rgba(255,255,255,0.06);border-radius:2px;margin-top:8px;overflow:hidden}
+.now-m .progress i{display:block;height:100%;background:linear-gradient(90deg,var(--teal-dark),var(--teal));transition:width .5s}
+/* ── Verdict line: "is it fine?" in one sentence, not a lone dot ── */
+.sechead.verdict h2{font-size:15px;letter-spacing:-.2px}
+.sechead.verdict.good h2{color:var(--green)}
+.sechead.verdict.warn h2{color:var(--amber)}
+.sechead.verdict.bad  h2{color:var(--red)}
+.sechead.verdict.idle h2{color:var(--text-muted)}
+.sechead.verdict .dot{margin-right:8px;position:relative}
+
+/* ── Alertas ─────────────────────────────────────────────────────────────── */
+.alerts-row{display:flex;flex-direction:column;gap:6px;padding:0 18px 14px}
+.alert{display:flex;align-items:flex-start;gap:9px;padding:8px 12px;border-radius:var(--radius-sm);
+  font:12px var(--sans);line-height:1.5;border:1px solid var(--line);background:var(--panel2)}
+.alert .ico{flex:none;margin-top:1px}
+.alert .txt{flex:1;min-width:0}
+.alert .t{font-weight:600;color:var(--text)}
+.alert .d{color:var(--text-muted);font-family:var(--mono);font-size:11px;margin-left:8px}
+.alert .lvl{flex:none;font:700 9.5px var(--mono);text-transform:uppercase;letter-spacing:.7px;
+  padding:2px 7px;border-radius:10px;border:1px solid currentColor;opacity:.9}
+.alert.critical{color:var(--red);border-color:color-mix(in srgb,var(--red) 40%,transparent);background:color-mix(in srgb,var(--red) 8%,transparent)}
+.alert.serious{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 40%,transparent);background:color-mix(in srgb,var(--amber) 8%,transparent)}
+.alert.warning{color:var(--amber);border-color:color-mix(in srgb,var(--amber) 25%,transparent);background:color-mix(in srgb,var(--amber) 5%,transparent)}
+.alert.critical .t,.alert.serious .t,.alert.warning .t{color:inherit}
+
+/* ── Acceptance by position (spec-decode) ────────────────────────────── */
+.subnote{font:10.5px var(--mono);color:var(--dim);margin:-4px 0 10px;letter-spacing:0}
+.specpos-wrap{height:180px;display:flex;flex-direction:column}
+.specpos{flex:1;display:flex;align-items:stretch;gap:10px;min-height:0}
+.specpos .sp{flex:1;min-width:0;display:flex;flex-direction:column}
+.specpos .spv{font:10.5px var(--mono);color:var(--text-muted);text-align:center;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.specpos .spbwrap{flex:1;min-height:0;display:flex;align-items:flex-end;justify-content:center}
+.specpos .spb{width:100%;max-width:48px;background:linear-gradient(180deg,var(--teal) 0%,var(--teal-dark) 100%);
+  border-radius:4px 4px 0 0;min-height:2px}
+.specpos .sp.zero .spb{background:var(--line)}
+.specpos .spi{font:10px var(--mono);color:var(--dimmer);text-align:center;margin-top:5px}
+.sp-empty{flex:1;display:flex;flex-direction:column;align-items:center;justify-content:center;
+  text-align:center;font:11.5px var(--mono);color:var(--dim);line-height:1.7;padding:0 14px}
+
+/* ── Tiles: tono + sparkline ──────────────────────────────────────────── */
+.tile.info .v{color:var(--teal)}
+.tile.warn .v{color:var(--amber)}
+.tile.bad .v{color:var(--red)}
+.tile .v small{font-size:11px;font-weight:500;color:var(--dim);letter-spacing:0}
+.tile .spark{display:block;width:100%;height:26px;margin-top:6px;color:var(--teal)}
+.tile .spark .area{opacity:.12}
+.tile .spark .line{fill:none;stroke:currentColor;stroke-width:1.6;stroke-linejoin:round;
+  stroke-linecap:round;vector-effect:non-scaling-stroke}
+
+/* ── Filas de modelos (reemplazan las cards) ──────────────────────────── */
+.model-rows{display:flex;flex-direction:column;max-height:360px;overflow-y:auto}
+.model-row{display:grid;grid-template-columns:9px minmax(0,1fr) auto auto;gap:12px;align-items:center;
+  padding:9px 18px;border-bottom:1px solid var(--line-subtle);font:12px var(--mono);transition:background .12s}
+.model-row:hover{background:color-mix(in srgb,var(--teal) 5%,transparent)}
+.model-row.live{background:color-mix(in srgb,var(--green) 4.5%,transparent)}
+.model-row .nm{color:#fff;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.model-row .mt{color:var(--dim);font-size:11px;white-space:nowrap}
+.model-row .acts{display:flex;gap:6px}
+/* A model in the catalog that the engine refused to load. The tooltip carries
+   the engine's own words, which is where the reservation arithmetic lives. */
+.badget{display:inline-block;margin-left:8px;padding:1px 7px;border-radius:9px;font:10px var(--mono);
+  color:var(--red);border:1px solid color-mix(in srgb,var(--red) 40%,transparent);
+  background:color-mix(in srgb,var(--red) 12%,transparent);vertical-align:1px;cursor:help}
+.model-row .acts button{padding:3px 9px;font-size:11px}
+/* Variante rica (Modelos/Control): estrella a la izquierda, engranaje a la derecha */
+.model-row.rich{grid-template-columns:16px 9px minmax(0,1fr) auto auto;gap:12px}
+.model-row.rich .acts{gap:5px}
+.model-row.rich .iconbtn{padding:2px;flex:none}
+
+/* Router tab: the catalog editor. It does not reuse .model-row's grid (dot,
+   name, artifact, actions), which does not fit an alias input plus a button. */
+.router-rows{display:flex;flex-direction:column;max-height:600px;overflow-y:auto}
+.router-row{display:grid;grid-template-columns:minmax(150px,1fr) minmax(140px,1fr) minmax(0,3fr) auto;
+  gap:10px;align-items:center;padding:9px 18px;border-bottom:1px solid var(--line-subtle);font:12px var(--mono)}
+.router-row:hover{background:color-mix(in srgb,var(--teal) 5%,transparent)}
+.router-id{color:#fff;font-weight:600;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.router-art{color:var(--dim);font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.router-art .real{color:var(--dimmer)}
+.router-row input{font:12px var(--mono);padding:5px 8px;min-width:0;background:var(--panel2);
+  border:1px solid var(--line);border-radius:var(--radius-sm);color:var(--text)}
+.router-row input:focus{outline:none;border-color:var(--teal)}
+.router-acts{display:flex;gap:6px}
+.router-acts button{padding:5px 12px;font-size:11.5px;white-space:nowrap}
+.router-head{display:grid;grid-template-columns:minmax(170px,1fr) minmax(150px,1fr) minmax(0,2fr) auto;
+  gap:10px;padding:6px 18px;font:10px var(--mono);text-transform:uppercase;letter-spacing:.7px;
+  color:var(--dim);border-bottom:1px solid var(--line-subtle)}
+.router-flag{display:inline-block;font:10.5px var(--mono);color:var(--text-muted);
+  border:1px solid var(--line-subtle);border-radius:6px;padding:1px 6px;margin-right:4px}
+
+/* Botones de icono: estrella y engranaje */
+.iconbtn{background:transparent;border:1px solid transparent;border-radius:var(--radius-sm);
+  color:var(--dimmer);padding:3px;cursor:pointer;display:inline-flex;align-items:center;justify-content:center;
+  transition:color .12s,background .12s}
+.iconbtn:hover{color:var(--teal);background:color-mix(in srgb,var(--teal) 8%,transparent)}
+.iconbtn svg{display:block}
+.starbtn.on{color:var(--amber)}
+.starbtn.on svg{fill:currentColor}
+
+/* Quick load (Dashboard): chips de favoritos, como Quartermaster */
+.quick{padding:12px 18px;border-bottom:1px solid var(--line-subtle)}
+.quick-label{font-size:10px;font-weight:700;text-transform:uppercase;letter-spacing:.7px;
+  color:var(--text-muted);margin-bottom:8px;display:flex;align-items:center;gap:8px}
+.quick-label::after{content:"";flex:1;height:1px;background:var(--line-subtle)}
+.chips{display:flex;flex-wrap:wrap;gap:8px}
+.chip{display:inline-flex;align-items:center;gap:8px;background:var(--panel2);border:1px solid var(--line);
+  border-radius:999px;padding:5px 12px;font:600 12px var(--mono);color:var(--text-muted);cursor:pointer;
+  transition:all .14s}
+.chip:hover{border-color:color-mix(in srgb,var(--teal) 40%,transparent);color:#fff}
+.chip.on{color:#fff;border-color:color-mix(in srgb,var(--green) 45%,transparent);background:color-mix(in srgb,var(--green) 8%,transparent)}
+.chip .dot{flex:none}
+
+/* The panel's own process stopped answering: every poll fails at once, so the
+   page would otherwise only look stale. No display rule here: [hidden] wins. */
+#offline{font:600 12px var(--mono);color:var(--red);border:1px solid currentColor;
+  border-radius:999px;padding:4px 11px;margin-right:10px}
+
+/* Aviso honesto cuando el valor viene de un archivo, no de un control */
+.filenote{display:flex;gap:10px;align-items:flex-start;margin-top:16px;padding:10px 12px;
+  border:1px solid color-mix(in srgb,var(--amber) 30%,transparent);border-radius:var(--radius-sm);background:color-mix(in srgb,var(--amber) 6%,transparent);
+  font:12px var(--sans);color:var(--text-muted);line-height:1.5}
+.filenote code{color:var(--amber);font-family:var(--mono)}
+.cfg-args{font:11.5px var(--mono);background:var(--bg-subtle);border:1px solid var(--line-subtle);
+  border-radius:var(--radius-sm);padding:10px 12px;white-space:pre-wrap;word-break:break-all;
+  color:var(--text-muted);max-height:150px;overflow:auto;margin-top:8px}
+.slots-host:empty{display:none}
+section.tight{margin:0}
+
+/* ── Listas con tope: no crecen infinito ──────────────────────────────── */
+.scroll-y{max-height:360px;overflow-y:auto;overflow-x:auto}
+.scroll-y::-webkit-scrollbar{width:9px;height:9px}
+.scroll-y::-webkit-scrollbar-thumb{background:var(--line);border-radius:5px}
+.scroll-y::-webkit-scrollbar-thumb:hover{background:var(--teal-dark)}
+
+/* ── Tres magnitudes de GPU, tres colores ─────────────────────────────── */
+.bar-row{display:flex;justify-content:space-between;gap:8px;font:11px var(--mono);margin-top:8px}
+.bar-row .bl{color:var(--text-muted)}
+.bar-row .bv{font-weight:600}
+.c-temp{color:var(--amber)}
+.c-pow{color:var(--text-muted)}
+.c-load{color:var(--text-muted)}
+
+:focus-visible{outline:2px solid var(--teal);outline-offset:2px;border-radius:4px}
+@media (prefers-reduced-motion: reduce){
+  *,*::before,*::after{transition:none !important;animation:none !important}
+}
+
+/* Ranking is a table on purpose: the axes are comparable columns, and a row of
+   gauges in a grid either overflows or hides which column is which. */
+#rank-rows table.rank{width:100%;border-collapse:collapse;font:11.5px var(--mono)}
+table.rank td{text-align:left;padding:8px 10px}
+table.rank th{text-align:left;color:var(--dim);font:600 10.5px var(--sans);letter-spacing:.3px;
+  padding:7px 10px;border-bottom:1px solid var(--line)}
+table.rank th .dim{font-weight:400;margin-left:4px;opacity:.65}
+table.rank td{border-bottom:1px solid var(--line-subtle);color:var(--text);vertical-align:middle}
+table.rank tr.live td{background:color-mix(in srgb,var(--green) 4%,transparent)}
+table.rank td.nm{color:#fff;font-weight:600;white-space:nowrap}
+table.rank td.num{white-space:nowrap}
+table.rank td.num .gauge{display:inline-block;width:30px;height:5px;border-radius:3px;
+  background:rgba(255,255,255,.09);overflow:hidden;margin-right:7px;vertical-align:1px}
+table.rank td.num .gauge i{display:block;height:100%;border-radius:3px}
+table.rank th.lo{color:var(--blue)}
+
+/* Fit: instant Hub results under the prober's input. One row per model, clickable. */
+.hf-hit {
+  display:flex; justify-content:space-between; align-items:center; gap:10px;
+  padding:7px 11px; border:1px solid var(--line-subtle); border-radius:var(--radius-sm);
+  margin:6px 0; cursor:pointer;
+}
+.hf-hit:hover { border-color:var(--teal) }
+.hf-hit .r { font:12.5px var(--mono); color:var(--text); overflow:hidden; text-overflow:ellipsis }
+.hf-hit .m { font:11.5px var(--mono); color:var(--dim); white-space:nowrap }
+
+/* Below 900 px the sidebar shrinks to a 64 px rail. Hovering it, or tabbing into
+   it, expands it back: the labels and the submenus stay reachable with no JS. */
+@media (max-width: 900px){
+  body{padding-left:64px}
+  .sidenav{width:64px;padding:10px 6px;overflow:hidden;transition:width .16s ease}
+  .sidenav:hover,.sidenav:focus-within{width:214px}
+  .sidenav .brand,.sidenav nav button,.subnav{white-space:nowrap;overflow:hidden}
+}
+
+/* ── Residency band ──────────────────────────────────────────────────────
+   Where a model's bytes live, as one scale: device, pinned host, and the
+   artifact's own files. Below it, the two tracks that decide throughput: the
+   KV the context holds, and how much prompt the prefix cache saved. */
+.resband{display:flex;flex-direction:column;gap:5px;padding:9px 14px 11px;
+  border-bottom:1px solid var(--line-subtle)}
+.resrow{display:flex;align-items:center;gap:9px;font:10.5px var(--mono);min-width:0}
+.reslbl{width:52px;flex:none;color:var(--dim);text-transform:uppercase;letter-spacing:.6px;font-size:9.5px}
+.restrack{flex:1;min-width:0;display:flex;height:9px;border-radius:2px;overflow:hidden;
+  background:rgba(255,255,255,.05)}
+.restrack i{display:block;height:100%;transition:width .4s}
+.restrack i + i{box-shadow:-1px 0 0 var(--panel2)}
+.restrack .dev{background:var(--res-device)}
+.restrack .host{background:var(--res-host)}
+.restrack .disk{background:var(--res-disk)}
+.restrack.thin{height:5px}
+.restrack.kv i{background:var(--teal)}
+.restrack.pfx i{background:var(--green)}
+.resval{flex:none;color:var(--text-muted);font-variant-numeric:tabular-nums;white-space:nowrap}
+.resval small{color:var(--dim)}
+.resval b{color:var(--text);font-weight:600}
+.resval .warn{color:var(--amber)}
+.resnone{color:var(--dimmer);font-size:10.5px}
+
+/* The rail's own version: a 60 px floor under the model's VRAM figure. */
+.resmini{display:flex;width:60px;height:7px;border-radius:2px;overflow:hidden;flex:none;
+  background:rgba(255,255,255,.05)}
+.resmini i{display:block;height:100%}
+.resmini .dev{background:var(--res-device)}
+.resmini .host{background:var(--res-host)}
+.resmini .disk{background:var(--res-disk)}
+
+/* Acceptance by draft position, small enough for the rail. The rails carry the
+   same zero base as the dashboard chart: a good spec clears position 0 and
+   decays, a bad one is a wall at pos 1. */
+.railstig{display:flex;align-items:flex-end;gap:2px;height:22px;flex:none}
+.railstig i{display:block;width:4px;min-height:1px;border-radius:1px 1px 0 0;
+  background:var(--teal-dark);transition:height .4s}
+.railstig i.hi{background:var(--teal)}
+.railstig.none{color:var(--dimmer);font-size:10px}
+
+/* ── Jobs drawer ─────────────────────────────────────────────────────────
+   One drawer for every page: a run that is streaming while the operator reads
+   another tab is still a run. It shows progress, not a log. */
+.jobdock{position:fixed;right:16px;bottom:16px;z-index:40;width:330px;
+  max-width:calc(100vw - 32px);background:var(--panel);border:1px solid var(--line);
+  border-radius:var(--radius);box-shadow:var(--shadow-md);font:11.5px var(--mono)}
+.jobdock[hidden]{display:none}
+.jd-head{display:flex;align-items:center;gap:8px;padding:7px 10px;
+  border-bottom:1px solid var(--line-subtle);cursor:pointer;user-select:none}
+.jobdock.min .jd-head{border-bottom:none}
+.jd-head .k{color:var(--dim);text-transform:uppercase;letter-spacing:.7px;font-size:9.5px;font-weight:700}
+.jd-head .n{color:var(--text);font-weight:600}
+.jd-head .caret{margin-left:auto;color:var(--dim);transition:transform .15s}
+.jobdock.min .jd-head .caret{transform:rotate(-90deg)}
+.jobdock.min .jd-body{display:none}
+.jd-row{display:flex;flex-direction:column;gap:5px;padding:8px 10px;
+  border-bottom:1px solid var(--line-subtle)}
+.jd-row:last-child{border-bottom:none}
+.jd-top{display:flex;align-items:baseline;gap:8px;min-width:0}
+.jd-kind{flex:none;color:var(--dim);text-transform:uppercase;font-size:9.5px;letter-spacing:.6px}
+.jd-id{flex:1;min-width:0;color:var(--text);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.jd-num{flex:none;color:var(--text-muted);font-variant-numeric:tabular-nums}
+.jd-track{height:4px;border-radius:2px;background:rgba(255,255,255,.06);overflow:hidden}
+.jd-track i{display:block;height:100%;background:var(--teal);transition:width .4s}
+.jd-row.done .jd-track i{background:var(--green)}
+.jd-row.bad .jd-track i{background:var(--red)}
+.jd-note{color:var(--dim);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.jd-row.done .jd-note{color:var(--green)}
+
+/* ── Themes ────────────────────────────────────────────────────────────── */
+/* A theme is a variable override: colour only, never layout or shape. The
+   default (no attribute) is the house steel-blue above; mono recedes to one
+   teal with categories on a single grey; cyberpunk is neon-on-graphite. */
+[data-theme="mono"]{
+  --teal:#2dd4bf; --teal-glow:rgba(45,212,191,0.16); --teal-dark:#0f766e;
+  --amber:#d29922; --red:#f85149; --green:#3fb950; --green-glow:rgba(63,185,80,0.16);
+  /* The identity variables collapse to one recoloured grey: the category pills
+     above still resolve, they just stop competing with state. */
+  --purple:#73849e; --blue:#73849e; --cyan:#73849e;
+}
+[data-theme="cyberpunk"]{
+  /* Synthwave: graphite with a violet cast, fuchsia accent, cyan/violet
+     identities. State colours keep the neon treatment but stay semantic. */
+  --bg:#0a0a12; --bg-subtle:#0e0e1a; --panel:#12121f; --panel2:#171726; --panel3:#1e1e33;
+  --line:#2b2b47; --line-subtle:#20203a;
+  --text:#f2f2fb;
+  --teal:#9d5cff; --teal-glow:rgba(157,92,255,0.16); --teal-dark:#5b2ea6;
+  --amber:#ffb800; --red:#ff3b5c; --green:#00ff9d; --green-glow:rgba(0,255,157,0.14);
+  --purple:#ff2ec4; --blue:#38bdf8; --cyan:#00e5ff;
+}
+[data-theme="graphite"]{
+  /* Neutral dark: the accent and every identity and state colour are the
+     classic ones; only the surfaces and the greys change. The text greys are
+     lighter than the classic ones because the panels are darker to the eye:
+     --dimmer #909090 clears 4.5:1 on every layer (5.3 on --bg, 4.6 on
+     --panel3), where #7f92b2 on the blue-tinted panels would read as blue. */
+  --bg:#181818; --bg-subtle:#1c1c1c; --panel:#202020; --panel2:#242424; --panel3:#2a2a2a;
+  --line:#333333; --line-subtle:#282828;
+  --text:#e8e8e8; --text-muted:#a8a8a8; --dim:#a0a0a0; --dimmer:#949494;
+  --teal:#38bdf8; --teal-glow:rgba(56,189,248,0.18); --teal-dark:#0284c7;
+  --amber:#fbbf24; --red:#f87171; --green:#34d399; --green-glow:rgba(52,211,153,0.18);
+  --purple:#a78bfa; --blue:#60a5fa; --cyan:#22d3ee;
+  --res-host:#6b6b6b; --res-disk:#3d3d3d;
+}
+[data-theme="opencode"]{
+  /* OpenCode's own dark palette (sst/opencode packages/tui/src/theme/assets/
+     opencode.json): the grey step ladder, the salmon primary, the violet
+     accent. Secondary, info and the state colours come straight from it. */
+  --bg:#0a0a0a; --bg-subtle:#141414; --panel:#141414; --panel2:#1e1e1e; --panel3:#282828;
+  --line:#3c3c3c; --line-subtle:#242424;
+  --text:#eeeeee; --text-muted:#9a9a9a; --dim:#949494; --dimmer:#8f8f8f;
+  --teal:#fab283; --teal-glow:rgba(250,178,131,0.18); --teal-dark:#a8542a;
+  --amber:#f5a742; --red:#e06c75; --green:#7fd88f; --green-glow:rgba(127,216,143,0.16);
+  --purple:#9d7cd8; --blue:#5c9cf5; --cyan:#56b6c2;
+  --res-host:#5f5f5f; --res-disk:#343434;
+}
+[data-theme="monokai"]{
+  /* OpenCode's monokai (same source, dark side): #272822 surfaces, cyan
+     primary, green/pink/yellow identities. Red is one step lighter than the
+     original #f92672: at 3.9:1 on the panel it failed the 4.5:1 floor this
+     panel keeps for every text colour (#fb75a3 clears it on every layer). textMuted #75715e, the original
+     comment grey, sits at 3.0:1 — the greys below are its ladder lifted to
+     the floor instead. */
+  --bg:#1e1f1c; --bg-subtle:#242521; --panel:#272822; --panel2:#2c2d26; --panel3:#34352d;
+  --line:#3e3d32; --line-subtle:#2e2f27;
+  --text:#f8f8f2; --text-muted:#b9b9ac; --dim:#a8a89b; --dimmer:#a0a095;
+  --teal:#66d9ef; --teal-glow:rgba(102,217,239,0.18); --teal-dark:#0e7490;
+  --amber:#e6db74; --red:#fb75a3; --green:#a6e22e; --green-glow:rgba(166,226,46,0.16);
+  --purple:#ae81ff; --blue:#66d9ef; --cyan:#66d9ef;
+  --res-host:#6f6f64; --res-disk:#3f4038;
+}
+
+/* ── The theme selector ────────────────────────────────────────────────── */
+.theme-sel{margin-left:auto;font:11.5px var(--mono);color:var(--text-muted);
+  background:var(--panel2);border:1px solid var(--line);border-radius:var(--radius-sm);
+  padding:4px 8px;flex:none}
+.theme-sel:focus{outline:none;border-color:var(--teal)}
+.theme-sel option{background:var(--panel2);color:var(--text)}
