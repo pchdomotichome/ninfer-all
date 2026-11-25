@@ -5,11 +5,12 @@
 #include "core/arena.h"
 #include "core/device_buffer.h"
 #include "core/device_wait.h"
-#include "core/host_pages.h"
 #include "core/pinned_memory.h"
 #include "core/startup.h"
 #include "core/tensor_parallel.h"
 #include "models/expert_profile.h"
+#include "models/inkling2/kv_format.h"
+#include "models/kv_storage_name.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
 #include "ninfer/ops/argmax.h"
@@ -23,12 +24,16 @@
 #include "runtime/contract/lookup_draft.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/rope_scaling.h"
+#include "runtime/engine/bad_words_rewind.h"
+#include "runtime/engine/context_image_store.h"
+#include "runtime/engine/session_slots.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/worker_fault.h"
 #include "runtime/engine/worker_recovery.h"
 #include "runtime/engine/effective_thinking_budget.h"
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
+#include "runtime/engine/pinned_block.h"
 #include "runtime/engine/model_instance.h"
 #include "text/structured_output.h"
 
@@ -59,6 +64,16 @@ std::uint64_t elapsed_ns(Clock::time_point from, Clock::time_point to) {
 
 double seconds(Clock::time_point from, Clock::time_point to) {
     return std::chrono::duration<double>(to - from).count();
+}
+
+// --loop-kv's spelling.
+const char* loop_kv_name(LoopKvCache mode) {
+    switch (mode) {
+    case LoopKvCache::PerPass: return "per-pass";
+    case LoopKvCache::LastFull: return "last-full";
+    case LoopKvCache::LastAll: return "last-all";
+    }
+    return "per-pass";
 }
 
 bool request_error(const std::exception_ptr& error) {
@@ -112,15 +127,19 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         }
     }
     // A speculative round verifies what a context lookup, the release's DSpark drafter (--spec
-    // dspark, the artifact's `dspark` component) or a standalone DSpine drafter (--spec dspine
-    // --draft-model) proposes.
+    // dspark, the artifact's `dspark` component), incoai's DFlash2 drafter (--spec dflash2, the
+    // artifact's `dflash2` component) or a standalone DSpine drafter (--spec dspine
+    // --draft-model) proposes. DSpark and DFlash2 are block drafters: a block of drafts a round
+    // for one decoding request.
     const SpeculativeOptions& speculative = options.speculative;
-    const bool dspine = speculative.backend == SpeculativeBackend::DSpine;
-    const bool dspark = speculative.backend == SpeculativeBackend::DSpark;
-    if (speculative.backend != SpeculativeBackend::None && !dspine && !dspark) {
-        throw std::invalid_argument("Inkling 2 drafts with its DSpark drafter (--spec dspark), a "
-                                    "DSpine drafter (--spec dspine --draft-model) or by context "
-                                    "lookup (--lookup-ngram)");
+    const bool dspine  = speculative.backend == SpeculativeBackend::DSpine;
+    const bool dspark  = speculative.backend == SpeculativeBackend::DSpark;
+    const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
+    const bool block   = dspark || dflash2;
+    if (speculative.backend != SpeculativeBackend::None && !dspine && !block) {
+        throw std::invalid_argument("Inkling 2 drafts with its DSpark drafter (--spec dspark), its "
+                                    "DFlash2 drafter (--spec dflash2), a DSpine drafter (--spec "
+                                    "dspine --draft-model) or by context lookup (--lookup-ngram)");
     }
     const std::uint32_t lookup_drafts =
         speculative.lookup_ngram == 0 ? 0
@@ -130,23 +149,19 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                                          speculative.draft_tokens > 7))) {
         throw std::invalid_argument("Inkling 2 verifies 1 to 7 drafts a round (--draft-tokens)");
     }
-    if ((speculative.draft_min_p.value_or(0.0F) != 0 && !dspine && !dspark) ||
+    if ((speculative.draft_min_p.value_or(0.0F) != 0 && !dspine && !block) ||
         speculative.draft_confidence.has_value() ||
-        speculative.mtp_attention_window != 0 || speculative.ngram_draft_tokens != 0 ||
-        speculative.ngram_archive_bytes != 0 ||
+        speculative.mtp_attention_window != 0 ||
+        (speculative.ngram_draft_tokens != 0 && !dflash2) || speculative.ngram_archive_bytes != 0 ||
         speculative.proposal_head == ProposalHead::Optimized ||
         (speculative.proposal_head != ProposalHead::Auto && !dspine) ||
-        (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !dspark)) {
+        (speculative.mtp_policy == MtpDraftPolicy::Adaptive && !block)) {
         throw std::invalid_argument("Inkling 2 has no --draft-confidence, n-gram copy proposals or "
                                     "archive, --mtp-attention-window or proposal head, "
-                                    "--adaptive-mtp only with --spec dspark and --draft-min-p only "
-                                    "with --spec dspine or dspark");
+                                    "--adaptive-mtp only with --spec dspark or dflash2 and "
+                                    "--draft-min-p only with --spec dspine, dspark or dflash2");
     }
-    if (options.kv_cache != KvCacheStorage::BFloat16 &&
-        options.kv_cache != KvCacheStorage::Float16) {
-        throw std::invalid_argument(
-            "Inkling 2 keeps its KV cache in F16 (--kv-dtype fp16, or bf16, the default)");
-    }
+    (void)models::inkling2::kv_format(options.kv_cache); // refuses, by name, one it does not store
     const auto& hybrid = options.hybrid_experts;
     if (hybrid.mapped_misses || hybrid.tail_skip_rank != 0 || hybrid.prefill_buffers != 0 ||
         hybrid.adaptive_cache) {
@@ -173,13 +188,19 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
         throw std::invalid_argument("--spec dspark: the artifact holds no Inkling 2 DSpark drafter "
                                     "(convert with --components text,dspark)");
     }
+    if (dflash2 && !models::inkling2::has_dflash2(reader)) {
+        throw std::invalid_argument("--spec dflash2: the artifact holds no Inkling 2 DFlash2 "
+                                    "drafter (convert with --components text,dflash2)");
+    }
     inspect.complete();
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
-    models::inkling2::LoadOptions load{.artifact = options.artifact_path,
-                                    .experts  = options.expert_residency,
-                                    .vision   = vision,
-                                    .dspark   = dspark};
+    models::inkling2::LoadOptions load{.artifact          = options.artifact_path,
+                                    .experts           = options.expert_residency,
+                                    .expert_host_bytes = options.hybrid_experts.host_bytes,
+                                    .vision            = vision,
+                                    .dspark   = dspark,
+                                    .dflash2  = dflash2};
     if (dspine) { load.dspine = speculative.draft_model; }
     // Expert parallelism: the routed experts divided over the devices, everything else on the
     // first. Without --tensor-split each device takes a share of its speed that fits beside what
@@ -230,18 +251,23 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, 8);
     executor.cuda_graphs   = options.use_cuda_graph;
+    executor.kv_cache      = options.kv_cache;
+    executor.loop_kv       = options.loop_kv;
     executor.draft_tokens  = dspine ? speculative.draft_tokens : lookup_drafts;
     executor.dspine        = dspine;
     executor.dspark        = dspark;
-    if (dspark) {
+    executor.dflash2       = dflash2;
+    if (block) {
         // The drafter's block less its anchor a round, or fewer with --draft-tokens; a round of a
         // context lookup's may verify as many as the lookup proposes.
-        const std::uint32_t block  = model->dspark_config()->block_size;
+        const std::uint32_t size   = dspark ? model->dspark_config()->block_size
+                                            : model->dflash2_config()->block_size;
         const std::uint32_t drafts = speculative.draft_tokens != 0 ? speculative.draft_tokens
-                                                                   : block - 1;
-        if (drafts > block - 1) {
-            throw std::invalid_argument("Inkling 2: --spec dspark verifies 1 to " +
-                                        std::to_string(block - 1) +
+                                                                   : size - 1;
+        if (drafts > size - 1) {
+            throw std::invalid_argument(std::string("Inkling 2: --spec ") +
+                                        (dspark ? "dspark" : "dflash2") + " verifies 1 to " +
+                                        std::to_string(size - 1) +
                                         " drafts a round (--draft-tokens), its block less the "
                                         "anchor");
         }
@@ -302,15 +328,27 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     }
     instance->free_after_weights = free_after_weights;
     instance->free_after_startup = free_bytes();
+    const char* kv_name = models::kv_storage_name(executor.kv_cache);
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "Inkling 2: %u sequence(s), prompt chunks of %u tokens, F16 KV %.0f MiB%s, "
+                       "Inkling 2: %u sequence(s), prompt chunks of %u tokens, %s KV %.0f MiB%s, "
                        "workspace %.0f MiB",
-                       executor.sequences, executor.prefill_chunk,
+                       executor.sequences, executor.prefill_chunk, kv_name,
                        double(instance->executor->memory().kv_bytes) / 1048576.0,
                        instance->executor->memory().kv_grows
                            ? " at most, growing with the sequences beside an elastic expert cache"
                            : "",
                        double(instance->executor->memory().workspace_bytes) / 1048576.0);
+    if (executor.loop_kv != LoopKvCache::PerPass) {
+        publish_diagnostic(
+            options.diagnostic_observer, DiagnosticLevel::Warning,
+            "Inkling 2: --loop-kv %s: the core's earlier passes read the last pass's keys and "
+            "values of %s, which only the last pass keeps (lossy: the output differs from the "
+            "model's and with how the tokens are split into calls)",
+            loop_kv_name(executor.loop_kv),
+            executor.loop_kv == LoopKvCache::LastFull
+                ? "its full-attention layers"
+                : "its full-attention layers and the rings of its windowed layers");
+    }
     if (model->expert_parallel()) {
         std::string ranges;
         for (std::size_t rank = 0; rank < device.size(); ++rank) {
@@ -324,13 +362,18 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
     }
     if (options.expert_residency != ExpertResidency::Device) {
         const auto memory = instance->executor->memory().experts;
+        const std::string pinned_end = pinned_block_end_note(model->storage_stats());
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
             "Inkling 2: experts in %s, cache %.0f MiB (%u slots), %u layer bank(s) %.0f MiB, "
-            "metadata %.1f MiB, pinned delivery %.1f MiB, pinned expert sources %.0f MiB",
-            options.expert_residency == ExpertResidency::Host ? "pinned host memory" : "artifact files",
+            "metadata %.1f MiB, pinned delivery %.1f MiB, pinned expert sources %.0f MiB, "
+            "expert sources in the files %.0f MiB%s",
+            options.expert_residency == ExpertResidency::Disk ? "artifact files"
+            : model->expert_file_bytes() > 0                 ? "pinned host memory and artifact files"
+                                                             : "pinned host memory",
             double(memory.cache_bytes) / 1048576, memory.cache_slots, memory.banks,
             double(memory.bank_bytes) / 1048576, double(memory.metadata_bytes) / 1048576,
-            double(memory.pinned_bytes) / 1048576, double(model->expert_pinned_bytes()) / 1048576);
+            double(memory.pinned_bytes) / 1048576, double(model->expert_pinned_bytes()) / 1048576,
+            double(model->expert_file_bytes()) / 1048576, pinned_end.c_str());
         const auto cpu = instance->executor->expert_cpu_description();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
             "Inkling 2: missing experts %s; cache seeded %s",
@@ -371,12 +414,31 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
                            double(drafter.device_bytes()) / 1048576.0,
                            double(instance->executor->memory().drafter_bytes) / 1048576.0);
     }
+    if (dflash2 && speculative.ngram_draft_tokens != 0) {
+        // --spec dflash2 turns n-gram copy proposals on by default (the Qwen3.5-core models');
+        // Inkling 2 drafts with the drafter and context lookup only, as Gemma 4 does.
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Inkling 2 drafts with its drafter and context lookup (--lookup-ngram); "
+                           "n-gram copy proposals (--ngram-draft-tokens) are not available for it");
+    }
+    if (dflash2) {
+        const auto& dc = *model->dflash2_config();
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Inkling 2: DFlash2 drafter, %u layers over a block of %u, up to %u "
+                           "drafts a round for one decoding request%s; ring of %u positions, "
+                           "ring and workspace %.1f MiB",
+                           dc.num_hidden_layers, dc.block_size,
+                           speculative.draft_tokens != 0 ? speculative.draft_tokens
+                                                         : dc.block_size - 1,
+                           lookup_drafts != 0 ? " where no context lookup matches" : "",
+                           dc.sliding_window,
+                           double(instance->executor->memory().drafter_bytes) / 1048576.0);
+    }
     if (dspark) {
         const auto& dc = *model->dspark_config();
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "Inkling 2: DSpark drafter, %u layers over a block of %u, up to %u "
-                           "drafts a round for one decoding request%s; its head table and "
-                           "contexts %.0f MiB",
+                           "drafts a round for one decoding request%s; its contexts %.1f MiB",
                            dc.num_hidden_layers, dc.block_size,
                            speculative.draft_tokens != 0 ? speculative.draft_tokens
                                                          : dc.block_size - 1,
@@ -430,13 +492,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& options, DeviceConte
 
 // A prompt's image: its span [begin, begin + count) and a key of its content (its item's digest
 // and grid).
-struct Inkling2MediaMark {
-    std::uint32_t begin = 0, count = 0;
-    std::uint64_t key   = 0;
-
-    friend bool operator==(const Inkling2MediaMark&, const Inkling2MediaMark&) = default;
-};
-using MediaMark = Inkling2MediaMark;
+using MediaMark = ContextMediaMark;
 
 static std::uint64_t image_key(const models::qwen3_5::VisionItem& item) {
     std::uint64_t key = 1469598103934665603ULL; // FNV-1a over the digest and grid
@@ -509,9 +565,15 @@ struct Inkling2Core::Request {
     // The last prompt chunk or accepted token, which the progress watchdog measures from.
     Clock::time_point progress;
     // Prefixes other prompts are expected to share (the end of the leading system messages, of
-    // tool declarations, of a declared cache boundary), ascending and below anchor_at: a prompt
-    // chunk ends at each, and the state there goes to the host store for them.
+    // tool declarations, of a declared cache boundary) and the checkpoint inside the prompt's last
+    // message (checkpoint_at, MessageCheckpoint), ascending and below anchor_at: a prompt chunk
+    // ends at each, and the state there goes to the store for them.
     std::vector<std::uint32_t> shared_at;
+    std::uint32_t checkpoint_at = 0;
+    // The checkpoint as MessageCheckpoint::at places it in the last message, before
+    // place_checkpoint() moves it to a prompt step's end (0: none), and where the template closes
+    // that message.
+    std::uint32_t message_checkpoint = 0, closed_at = 0;
 
     std::uint32_t slot         = 0;
     std::uint32_t reused       = 0;
@@ -527,12 +589,24 @@ struct Inkling2Core::Request {
     // the sequence goes back to that many tokens after it.
     std::optional<std::size_t> hold_fed;
     bool stop_rewind = false;
+    // Banned words (bad_words) with rewinds: the tokens its sequence had read before the generated
+    // token where a banned word's hold begins, and the purpose of the draw that took that token,
+    // whose logits the slot's hold_logits keep. words_rewind: a rewind to that generated token
+    // which a speculative round completes once it commits; redrawing: the deferred draw is the
+    // rewind's.
+    std::optional<std::size_t> words_fed;
+    std::int32_t words_purpose = 0;
+    std::optional<std::uint32_t> words_rewind;
+    bool redrawing = false;
     std::vector<TokenId> generated;
     std::optional<GenerationBudget> budget;
     Clock::time_point admitted, prefill_start, prefill_end, first_token, last_token;
+    // The prompt tokens and the prompt time the stats hold so far (count_prefill).
+    std::uint32_t prefill_counted = 0;
+    Clock::time_point prefill_counted_at;
     SpeculativeStats speculative; // an Engine with --lookup-ngram only
-    // With --adaptive-mtp: how far its DSpark drafts survive, position by position.
-    runtime::MtpAdaptiveSignal spark_signal;
+    // With --adaptive-mtp: how far its block drafter's drafts survive, position by position.
+    runtime::MtpAdaptiveSignal block_signal;
 };
 
 struct Inkling2Core::Impl {
@@ -545,6 +619,9 @@ struct Inkling2Core::Impl {
         // runtime::lookup_draft's copy source, as its distance from the end of `fed`.
         std::size_t lookup_lag = 0;
         models::inkling2::SequenceSnapshot snapshot;
+        // What `anchor` is: the prompt's turn closure, or its end where a next turn keeps it
+        // (the rewrite checkpoint's response replay).
+        PrefixReusePath anchor_path = PrefixReusePath::PrivateTurnClosure;
         std::uint64_t last_used = 0;
         bool disposable         = false; // its last request's
     };
@@ -558,12 +635,14 @@ struct Inkling2Core::Impl {
         const std::uint32_t* mask                = nullptr; // a grammar's next-token mask
         // The typed readout's token ids, on a request's first generated token only.
         const std::vector<TokenId>* readout = nullptr;
+        // A token the row cannot take (<|content_thinking|> once an early close was applied).
+        std::optional<TokenId> ban_token;
     };
 
     Inkling2Instance& instance;
     DeviceContext& device;
     const std::uint32_t max_context;
-    const KvCacheStorage kv_cache; // the requested name of the F16 cache (bf16 or fp16)
+    const KvCacheStorage kv_cache; // the storage (mxfp8, rk8v4, rk4v4, or bf16 / fp16 naming F16)
     const std::size_t max_outstanding;
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
@@ -572,17 +651,22 @@ struct Inkling2Core::Impl {
     const std::uint32_t drafts;       // drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
-    // --spec dspark: the drafts the DSpark drafter proposes a round where no lookup does (0 is
-    // off), and its block's positions.
-    const std::uint32_t spark_drafts, spark_block;
+    const SpeculativeBackend backend; // --spec
+    // --spec dspark or dflash2: the drafts the block drafter proposes a round where no lookup does
+    // (0 is off), and its block's positions.
+    const std::uint32_t block_drafts, block_width;
     // --draft-min-p: a drafter's round verifies through its first draft at or below this
     // probability.
     const float draft_floor;
-    // --adaptive-mtp with --spec dspark: the drafts of a lone request's round, from how far its
+    // --adaptive-mtp with a block drafter: the drafts of a lone request's round, from how far its
     // drafts survive and the round times measured at each width; and the width of the round
     // running (0 when it is not the controller's).
-    std::optional<runtime::MtpAdaptiveBatchController> spark_controller;
-    std::uint32_t spark_round_width = 0;
+    std::optional<runtime::MtpAdaptiveBatchController> block_controller;
+    std::uint32_t block_round_width = 0;
+    // With the controller: whether a lone request's rounds beat plain decode steps, timed as they
+    // run, and the request it times.
+    std::optional<runtime::SpeculationGate> block_gate;
+    std::uint64_t block_gate_cohort = 0;
     const DiagnosticObserver diagnostics;
 
     mutable std::mutex queue_mutex;
@@ -599,42 +683,38 @@ struct Inkling2Core::Impl {
     std::vector<Slot> slots;
     std::uint64_t use_clock                 = 0;
 
-    // The context cache past the sequences: images of the prefixes they give up (the state a turn
-    // closed at, and where a sequence ended) and of shared prefixes, in pinned host memory up to a
-    // budget, the least recently used dropped first. A prompt resumes from the longest stored
-    // prefix when no free sequence serves more of it.
-    struct Stored {
-        std::vector<TokenId> tokens;
-        std::vector<MediaMark> media;
-        models::inkling2::SequenceImage header;
-        PrefixReusePath path = PrefixReusePath::PrivateEndpoint;
-        std::vector<std::byte*> pages; // slices of host_pages
-        std::uint64_t bytes     = 0;
-        std::uint64_t last_used = 0;
-    };
-    // The images live in pages of one buffer pinned at startup: pinning and unpinning each image
-    // would stall every sequence, and since nothing is freed, the copies need no host wait (the
-    // executor's stream orders a page's reuse after the copies before it).
-    static constexpr std::size_t kHostPageBytes = std::size_t(8) << 20;
-    std::unique_ptr<HostPages> host_pages;
-    std::vector<std::byte*> free_pages;
+    // The context cache past the sequences (context_image_store.h): images of the prefixes they
+    // give up (the state a turn closed at, and where a sequence ended), of shared prefixes and of
+    // checkpoints inside a prompt's last message. A prompt resumes from the longest stored prefix
+    // when no free sequence serves more of it. The host pages are pinned at startup: pinning and
+    // unpinning each image would stall every sequence, and the executor's stream orders a page's
+    // reuse after the copies before it.
+    using Store = ContextImageStore<models::inkling2::SequenceImage>;
+    Store store;
+    // Session slots (session_slots.h).
+    SessionSlots session;
+    // --prefix-cache-file: the store written at a clean stop and read at startup.
+    std::filesystem::path cache_file;
+    std::string cache_identity;
+    PrefixCacheSaveControl cache_save;
     // An image holds the sliding rings whatever its length (53 MiB in F16), which copy back in a
     // few milliseconds against about 0.2 ms of prefill per token: the bound is the budget. A
     // conversation's prefixes are many and keep 1024 tokens or more; a shared prefix, which many
-    // requests reuse, once its image pays (image_pays).
+    // requests reuse, and a checkpoint, once its image pays (image_pays).
     static constexpr std::size_t kMinStoredTokens = 1024;
     // Host copies of an image each way, about PCIe 4.0 x16's; and the prefill time per token.
     static constexpr double kImageCopyBytesPerSecond = 12e9;
     static constexpr double kPrefillSecondsPerToken  = 2e-4;
-    std::vector<Stored> stored;
-    std::uint64_t host_budget = 0, host_used = 0;
     std::uint32_t decode_run                = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
 
     DeviceBuffer sample_config, sample_position, sample_out, token_counts, score_targets, score_out;
+    DeviceBuffer bf16_neg_mask; // BF16 -8192 (0xC600), the logit of a banned token (ban)
     // A row's logits kept while its grammar mask is late (one per sequence), and those of the rows
     // sampled together afterwards, side by side.
     DeviceBuffer saved_logits, deferred_logits;
+    // The logits that drew the token where a banned word's hold begins, one row per sequence.
+    DeviceBuffer hold_logits;
     std::size_t vocab_rows = 0; // logits per row
     DeviceBuffer token_mask;
     DeviceBuffer logprob_ids, logprob_values, logprob_lse, logprob_flag;
@@ -661,10 +741,11 @@ struct Inkling2Core::Impl {
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
-          spark_drafts(i.executor->dspark_block() == 0      ? 0U
+          backend(options.speculative.backend),
+          block_drafts(i.executor->block_drafts() == 0      ? 0U
                        : options.speculative.draft_tokens != 0 ? options.speculative.draft_tokens
-                                                               : i.executor->dspark_block()),
-          spark_block(i.executor->dspark_block() + 1),
+                                                               : i.executor->block_drafts()),
+          block_width(i.executor->block_drafts() + 1),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
@@ -672,9 +753,10 @@ struct Inkling2Core::Impl {
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
                   : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
-        if (spark_drafts != 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
-            spark_controller.emplace();
-            spark_controller->reset(spark_drafts, 1);
+        if (block_drafts != 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
+            block_controller.emplace();
+            block_controller->reset(block_drafts, 1);
+            block_gate.emplace();
         }
         if (reuse_prefixes) {
             // The host tier's budget, sized here once the weights are loaded when it is
@@ -683,15 +765,26 @@ struct Inkling2Core::Impl {
             const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
-            const std::size_t pages = static_cast<std::size_t>(budget / kHostPageBytes);
-            host_budget             = std::uint64_t(pages) * kHostPageBytes;
-            if (pages > 0) {
-                host_pages = std::make_unique<HostPages>(host_budget);
-                host_pages->pin();
-                auto* base = static_cast<std::byte*>(host_pages->data());
-                free_pages.reserve(pages);
-                for (std::size_t i = pages; i-- > 0;) { free_pages.push_back(base + i * kHostPageBytes); }
-            }
+            auto* executor            = i.executor.get();
+            const auto* spine_model   = i.model->dspine();
+            // An image holds the caches the --loop-kv mode keeps, so the mode names its profile.
+            const std::string profile = context_image_profile(
+                "inkling2", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
+                executor->image_bytes(1),
+                (spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string()) +
+                    (options.loop_kv != LoopKvCache::PerPass
+                         ? std::string("-loop-") + loop_kv_name(options.loop_kv)
+                         : std::string()));
+            store.configure(
+                context_image_store_options(cache, budget, budget, profile), profile,
+                [executor](std::uint32_t position) { return executor->image_bytes(position); },
+                [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
+            store.pin_reserve();
+            cache_file     = cache.hybrid.persistent_file;
+            cache_identity = cache.hybrid.persistent_identity;
+            cache_save     = cache.hybrid.persistent_save;
+            restore_prefix_cache(store, cache_file, cache_identity, diagnostics);
+            stats.host_kv_occupied_bytes = store.host_used();
         }
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
@@ -705,6 +798,7 @@ struct Inkling2Core::Impl {
             vocab_rows      = static_cast<std::size_t>(instance.executor->logits(1).ne[0]);
             saved_logits    = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
             deferred_logits = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
+            hold_logits     = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
         }
         sample_config   = DeviceBuffer(rows * sizeof(ops::SamplingConfig));
         sample_position = DeviceBuffer(rows * sizeof(std::int32_t));
@@ -727,6 +821,10 @@ struct Inkling2Core::Impl {
             std::make_unique<PinnedHostBuffer>(top * (sizeof(std::int32_t) + sizeof(float)));
         const std::int32_t enabled = 1;
         CUDA_CHECK(ninfer::copy_and_wait(logprob_flag.p, &enabled, sizeof(enabled),
+                                         cudaMemcpyHostToDevice));
+        bf16_neg_mask = DeviceBuffer(sizeof(std::uint16_t));
+        const std::uint16_t kBf16NegLarge = 0xC600U;
+        CUDA_CHECK(ninfer::copy_and_wait(bf16_neg_mask.p, &kBf16NegLarge, sizeof(kBf16NegLarge),
                                          cudaMemcpyHostToDevice));
         std::size_t workspace = std::max<std::size_t>(
             {ops::sampling_workspace_capacity_bytes(static_cast<std::int32_t>(domain), 1,
@@ -846,14 +944,35 @@ struct Inkling2Core::Impl {
     // Starts the mask of a structured-output request's next token, from its grammar's state now.
     void schedule_mask(Request& r) {
         const auto grammar = r.output.grammar_state();
+        if (grammar) { allow_rewinds(r); }
         r.mask = grammar ? runtime::GrammarMaskJob::start(*grammar, mask_words()) : nullptr;
+    }
+
+    // Banned words: whether the request may take its output back to where a banned word began
+    // once its next round has read its positions (OutputSession::allow_bad_words_rewind). Before
+    // the prompt, the first token's hold is the prompt's end, which the sequence can return to.
+    void allow_rewinds(Request& r) {
+        if (r.branches || !r.decoding) {
+            r.output.allow_bad_words_rewind(!r.branches);
+            return;
+        }
+        const auto& executor = *instance.executor;
+        const std::uint32_t at    = executor.position(r.slot);
+        const std::uint32_t ahead = std::max<std::uint32_t>(
+            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+        const auto from =
+            r.words_fed ? static_cast<std::uint32_t>(*r.words_fed) : at;
+        r.output.allow_bad_words_rewind(from <= at &&
+                                        at + ahead - from <= executor.rewind_reach(r.slot, from));
     }
 
     // After a structured request's accepted tokens: one that decodes plainly starts its next mask
     // now, a step ahead; one that speculates fills its round's columns during the verification.
+    // A request whose token waits for a rewind's draw needs that token's mask.
     void next_mask(const std::shared_ptr<Request>& request) {
         Request& r = *request;
-        if (r.constrained && active(request) && !(drafts > 0 && r.mask_cost.speculates())) {
+        if (r.constrained && active(request) &&
+            (r.awaiting_sample || !(drafts > 0 && r.mask_cost.speculates()))) {
             schedule_mask(r);
         } else {
             r.mask.reset();
@@ -945,8 +1064,11 @@ struct Inkling2Core::Impl {
         for (;;) {
             {
                 std::unique_lock lock(queue_mutex);
-                queue_cv.wait(lock, [&] { return stopping || !pending.empty() || any_active(); });
+                queue_cv.wait(lock, [&] {
+                    return stopping || !pending.empty() || any_active() || session.tasks.pending();
+                });
                 if (stopping) {
+                    session.tasks.close(lock);
                     auto waiting = std::move(pending);
                     pending.clear();
                     lock.unlock();
@@ -956,13 +1078,17 @@ struct Inkling2Core::Impl {
                     for (auto& slot : slots) {
                         if (slot.request) { complete(std::exchange(slot.request, {}), unavailable); }
                     }
+                    persist();
                     publish_stats();
                     return;
                 }
+                session.tasks.run_queued(lock);
             }
             bool worked = true;
             try {
-                admit();
+                // An admitted prompt shows as running while its first step computes, which
+                // can take as long as the whole prompt.
+                if (admit()) { publish_stats(); }
                 worked = step();
                 check_progress();
             } catch (...) { fail_engine(std::current_exception()); }
@@ -983,6 +1109,7 @@ struct Inkling2Core::Impl {
     }
 
     void publish_stats() {
+        publish_slot_states(*this);
         std::uint32_t running = 0, prefilling = 0, decoding = 0;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }
@@ -999,18 +1126,27 @@ struct Inkling2Core::Impl {
 
     // Drops every stored image of a prefix of the request's prompt.
     void drop_stored_prefixes(const Request& r) {
-        for (std::size_t i = stored.size(); i-- > 0;) {
-            const std::vector<TokenId>& tokens = stored[i].tokens;
-            if (tokens.size() > r.prompt_tokens.size() ||
-                !std::equal(tokens.begin(), tokens.end(), r.prompt_tokens.begin())) {
-                continue;
-            }
-            free_pages.insert(free_pages.end(), stored[i].pages.begin(), stored[i].pages.end());
-            host_used -= stored[i].pages.size() * kHostPageBytes;
-            stored.erase(stored.begin() + static_cast<std::ptrdiff_t>(i));
-        }
+        store.drop_if([&](const Store::Image& image) {
+            return image.tokens.size() <= r.prompt_tokens.size() &&
+                   std::equal(image.tokens.begin(), image.tokens.end(), r.prompt_tokens.begin());
+        });
         std::lock_guard lock(stats_mutex);
-        stats.host_kv_occupied_bytes = host_used;
+        stats.host_kv_occupied_bytes = store.host_used();
+    }
+
+    // A clean stop: what the sequences hold goes to the store, the store to the prefix cache file,
+    // and what only host pages hold to the disk tier. A failed Engine writes nothing.
+    void persist() noexcept {
+        if (failed || !store.enabled() || (cache_file.empty() && !store.has_disk_tier())) {
+            return;
+        }
+        try {
+            for (std::uint32_t s = 0; s < slots.size(); ++s) { retire(s); }
+            if (!cache_file.empty()) {
+                save_prefix_cache(store, cache_file, cache_identity, cache_save, diagnostics);
+            }
+            spill_to_disk_tier(store, diagnostics);
+        } catch (...) {}
     }
 
     // Ends one request whose logits came out non-finite, or whose sampled or licensed token lies
@@ -1067,45 +1203,84 @@ struct Inkling2Core::Impl {
         return static_cast<std::uint32_t>(held.size());
     }
 
-    // Frees pages for an image of `bytes`, dropping the least recently used images; false when
-    // the budget cannot hold it at all.
-    bool make_host_room(std::uint64_t bytes) {
-        const std::size_t pages = static_cast<std::size_t>((bytes + kHostPageBytes - 1) / kHostPageBytes);
-        if (pages > host_budget / kHostPageBytes) { return false; }
-        while (free_pages.size() < pages) {
-            const auto oldest = std::min_element(stored.begin(), stored.end(), [](const Stored& a, const Stored& b) {
-                return a.last_used < b.last_used;
-            });
-            if (oldest == stored.end()) { return false; }
-            free_pages.insert(free_pages.end(), oldest->pages.begin(), oldest->pages.end());
-            host_used -= oldest->pages.size() * kHostPageBytes;
-            stored.erase(oldest);
+    // Where the prompt departs from what a sequence read (`held`, with `held_media`): their
+    // common prefix, at most what prefix_reuse() allows, cut back to the start of a media unit it
+    // would split; 0 when the media units before it differ.
+    static std::uint32_t departure(const std::vector<TokenId>& held,
+                                   const std::vector<MediaMark>& held_media,
+                                   const Request& prompt) {
+        const auto& tokens = prompt.prompt_tokens;
+        if (held.empty() || tokens.empty()) { return 0; }
+        const std::size_t most =
+            std::min(held.size(), prompt.branches ? tokens.size() : tokens.size() - 1);
+        std::size_t at = std::size_t(
+            std::mismatch(held.begin(), held.begin() + std::ptrdiff_t(most), tokens.begin()).first -
+            held.begin());
+        for (const MediaMark& mark : held_media) {
+            if (mark.begin < at && at < mark.begin + mark.count) { at = mark.begin; }
         }
-        return true;
-    }
-
-    [[nodiscard]] std::optional<std::size_t> stored_index(const std::vector<TokenId>& tokens,
-                                                          const std::vector<MediaMark>& media) const {
-        for (std::size_t i = 0; i < stored.size(); ++i) {
-            if (stored[i].tokens == tokens && stored[i].media == media) { return i; }
+        std::size_t a = 0, b = 0;
+        while (a < held_media.size() && held_media[a].begin < at) { ++a; }
+        while (b < prompt.media.size() && prompt.media[b].begin < at) { ++b; }
+        if (a != b || !std::equal(held_media.begin(), held_media.begin() + std::ptrdiff_t(a),
+                                  prompt.media.begin())) {
+            return 0;
         }
-        return std::nullopt;
+        return static_cast<std::uint32_t>(at);
     }
 
     // The stored image that serves the most of the prompt, and how much.
     [[nodiscard]] std::pair<std::size_t, std::uint32_t> find_stored(const Request& prompt) const {
-        std::pair<std::size_t, std::uint32_t> best{0, 0};
-        for (std::size_t i = 0; i < stored.size(); ++i) {
-            const std::uint32_t length = prefix_reuse(stored[i].tokens, stored[i].media, prompt);
-            if (length > best.second) { best = {i, length}; }
-        }
-        return best;
+        return store.best([&](const Store::Image& image) {
+            return prefix_reuse(image.tokens, image.media, prompt);
+        });
     }
 
-    // Whether a shared prefix of `tokens` is worth an image: saving it and copying it back take
-    // less time than computing its tokens again. The prompt's chunks end where such images lie,
-    // so the answer depends on the prefix alone, never on what ran before or beside it: a prompt
-    // computes in the same chunks, and to the same values, under any load.
+    // The message checkpoint at a prompt step's end when the steps copy or read the experts
+    // (MessageCheckpoint::on_steps); where they stay on the GPU, as placed.
+    [[nodiscard]] std::uint32_t checkpoint_on_steps(std::uint32_t at,
+                                                    std::span<const std::uint32_t> frontiers,
+                                                    std::span<const ContextMediaMark> media,
+                                                    std::uint32_t from) const {
+        if (instance.model->expert_residency() == ExpertResidency::Device) { return at; }
+        return MessageCheckpoint::on_steps(at, frontiers, media,
+                                           instance.executor->options().prefill_chunk, from);
+    }
+
+    // The states a request keeps besides its checkpoint: the shared prefixes, and the anchor when
+    // it moved inside the last message's closure.
+    [[nodiscard]] static std::vector<std::uint32_t> kept_states(const Request& r) {
+        std::vector<std::uint32_t> kept = r.shared_at;
+        if (r.checkpoint_at != 0) {
+            kept.erase(std::find(kept.begin(), kept.end(), r.checkpoint_at));
+        }
+        if (r.anchor_at < r.closed_at) {
+            kept.insert(std::upper_bound(kept.begin(), kept.end(), r.anchor_at), r.anchor_at);
+        }
+        return kept;
+    }
+
+    // The message checkpoint on the prompt steps that run from `from`: placed when the request is
+    // made (from 0) and again where its prompt resumes, whose steps would otherwise end on both
+    // sides of a checkpoint placed for steps from 0 and add one.
+    void place_checkpoint(Request& r, std::uint32_t from) const {
+        const std::vector<std::uint32_t> kept = kept_states(r);
+        if (r.checkpoint_at != 0) {
+            r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.checkpoint_at));
+            r.checkpoint_at = 0;
+        }
+        if (r.message_checkpoint == 0) { return; }
+        if (const std::uint32_t at = checkpoint_on_steps(r.message_checkpoint, kept, r.media, from);
+            at > from && at >= kMinStoredTokens && at < r.anchor_at && image_pays(at)) {
+            r.checkpoint_at = at;
+            r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
+        }
+    }
+
+    // Whether a shared prefix or a checkpoint of `tokens` is worth an image: saving it and copying
+    // it back take less time than computing its tokens again. The prompt's chunks end where such
+    // images lie, so the answer depends on the prefix alone, never on what ran before or beside it:
+    // a prompt computes in the same chunks, and to the same values, under any load.
     [[nodiscard]] bool image_pays(std::uint32_t tokens) const {
         const double copy =
             2.0 * double(instance.executor->image_bytes(tokens)) / kImageCopyBytesPerSecond;
@@ -1117,37 +1292,26 @@ struct Inkling2Core::Impl {
     void store_image(std::uint32_t s, const std::vector<TokenId>& tokens,
                      const std::vector<MediaMark>& media,
                      const models::inkling2::SequenceSnapshot* at, PrefixReusePath path) {
-        if (host_budget == 0) { return; }
-        if (path == PrefixReusePath::SharedStablePrefix
-                ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
-                : tokens.size() < kMinStoredTokens) {
-            return;
-        }
-        if (const auto known = stored_index(tokens, media)) {
-            stored[*known].last_used = ++use_clock;
+        if (!store.enabled()) { return; }
+        const bool frontier = path == PrefixReusePath::SharedStablePrefix ||
+                              path == PrefixReusePath::PrivateLongAnchor;
+        if (frontier ? !image_pays(static_cast<std::uint32_t>(tokens.size()))
+                     : tokens.size() < kMinStoredTokens) {
             return;
         }
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
-        const std::uint64_t bytes = executor.image_bytes(position);
-        if (!make_host_room(bytes)) { return; }
-        Stored image;
-        image.tokens = tokens;
-        image.media  = media;
-        image.path   = path;
-        image.bytes  = bytes;
-        const auto count = static_cast<std::ptrdiff_t>((bytes + kHostPageBytes - 1) / kHostPageBytes);
-        image.pages.assign(free_pages.end() - count, free_pages.end());
-        free_pages.erase(free_pages.end() - count, free_pages.end());
-        image.header    = executor.save_image(s, at, image.pages, kHostPageBytes);
-        image.last_used = ++use_clock;
-        host_used += image.pages.size() * kHostPageBytes;
-        stored.push_back(std::move(image));
+        const auto bytes = store.put(
+            tokens, media, path, position,
+            [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
+                return executor.save_image(s, at, pages, page_bytes);
+            });
+        if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
         stats.state_d2h_count += 1;
-        stats.state_d2h_bytes += bytes;
-        stats.host_kv_occupied_bytes = host_used;
+        stats.state_d2h_bytes += *bytes;
+        stats.host_kv_occupied_bytes = store.host_used();
     }
 
     // Keeps what sequence `s` holds before its state goes: the prefix its last prompt's turn
@@ -1158,21 +1322,59 @@ struct Inkling2Core::Impl {
                               std::equal(slot.anchor.begin(), slot.anchor.end(), slot.fed.begin());
         if (anchored) {
             store_image(s, slot.anchor, slot.anchor_media, &slot.snapshot,
-                        PrefixReusePath::PrivateTurnClosure);
+                        slot.anchor_path);
         }
         if (slot.fed != slot.anchor && !slot.disposable) {
             store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
         }
     }
 
-    // Loads stored image `index` into sequence `s`.
-    void restore_stored(std::uint32_t s, std::size_t index) {
-        Stored& image = stored.at(index);
-        instance.executor->load_image(s, image.header, image.pages, kHostPageBytes);
-        image.last_used = ++use_clock;
+    // Loads the stored image of `tokens` and `media` into sequence `s`; false when the store no
+    // longer holds it.
+    bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
+                        const std::vector<MediaMark>& media) {
+        auto& executor   = *instance.executor;
+        const auto bytes = store.load(
+            tokens, media,
+            [&](const models::inkling2::SequenceImage& header, std::span<std::byte* const> pages,
+                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
+        if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
-        stats.state_h2d_bytes += image.bytes;
+        stats.state_h2d_bytes += *bytes;
+        stats.host_kv_occupied_bytes = store.host_used();
+        return true;
+    }
+
+    // Sequence `s` resumes from the stored image of `tokens` and `media`, as a request would;
+    // false when the store no longer holds it.
+    bool resume_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
+                       const std::vector<MediaMark>& media) {
+        if (!restore_stored(s, tokens, media)) { return false; }
+        Slot& slot = slots[s];
+        slot.fed   = tokens;
+        slot.media = media;
+        slot.anchor.clear();
+        slot.anchor_media.clear();
+        slot.disposable = false;
+        return true;
+    }
+
+    // Sequence `s` holds nothing.
+    void clear_session(std::uint32_t s) {
+        instance.executor->reset(s);
+        Slot& slot = slots[s];
+        slot.fed.clear();
+        slot.anchor.clear();
+        slot.media.clear();
+        slot.anchor_media.clear();
+    }
+
+    // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
+    // end, else the end, which the template keeps for a next turn.
+    static PrefixReusePath anchor_path(const Request& r) {
+        return r.anchor_at < r.prompt_tokens.size() ? PrefixReusePath::PrivateTurnClosure
+                                                   : PrefixReusePath::PrivateResponseReplay;
     }
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
@@ -1181,13 +1383,15 @@ struct Inkling2Core::Impl {
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
 
-    void admit() {
+    // Moves queued requests into free sequences; returns whether a request left the queue.
+    bool admit() {
+        bool moved = false;
         for (;;) {
             std::optional<std::uint32_t> best;
             std::shared_ptr<Request> request;
             {
                 std::lock_guard lock(queue_mutex);
-                if (pending.empty()) { return; }
+                if (pending.empty()) { return moved; }
                 for (std::uint32_t s = 0; s < slots.size(); ++s) {
                     if (slots[s].request) { continue; }
                     if (!best) {
@@ -1202,9 +1406,10 @@ struct Inkling2Core::Impl {
                         best = s;
                     }
                 }
-                if (!best) { return; }
+                if (!best) { return moved; }
                 request = std::move(pending.front());
                 pending.pop_front();
+                moved = true;
             }
             if (Clock::now() > request->deadline) {
                 complete(request, std::make_exception_ptr(
@@ -1238,14 +1443,26 @@ struct Inkling2Core::Impl {
             const std::uint32_t live       = prefix_reuse(slot.fed, slot.media, r);
             const std::uint32_t anchored   = prefix_reuse(slot.anchor, slot.anchor_media, r);
             const auto [image, from_store] = find_stored(r);
-            if (from_store > std::max(live, anchored)) {
-                std::vector<TokenId> tokens  = stored[image].tokens;
-                std::vector<MediaMark> media = stored[image].media;
-                const PrefixReusePath path   = stored[image].path;
+            // A prompt that departs from what the sequence read after its last prompt (a reply the
+            // template renders otherwise, a regenerated one) resumes where it departs, the
+            // sequence taken back there, when its rings still hold that position's window: the
+            // closure of the last prompt, which the anchor at the default boundary would compute
+            // again, and the reply's tokens the prompt keeps.
+            const std::uint32_t departs = live == 0 ? departure(slot.fed, slot.media, r) : 0;
+            if (departs > std::max(anchored, from_store) &&
+                executor.rewind(s, static_cast<std::uint32_t>(slot.fed.size()) - departs)) {
+                slot.fed.resize(departs);
+                std::erase_if(slot.media,
+                              [departs](const MediaMark& mark) { return mark.begin >= departs; });
+                reused       = departs;
+                r.reuse_path = PrefixReusePath::PrivateEndpoint;
+            } else if (from_store > std::max(live, anchored)) {
+                std::vector<TokenId> tokens  = store.images()[image].tokens;
+                std::vector<MediaMark> media = store.images()[image].media;
+                const PrefixReusePath path   = store.images()[image].path;
                 retire(s);
-                // Retiring may have dropped or moved the image: find it again.
-                if (const auto index = stored_index(tokens, media)) {
-                    restore_stored(s, *index);
+                // Retiring may have dropped or moved the image: restore_stored finds it again.
+                if (restore_stored(s, tokens, media)) {
                     slot.fed   = std::move(tokens);
                     slot.media = std::move(media);
                     slot.anchor.clear();
@@ -1254,12 +1471,15 @@ struct Inkling2Core::Impl {
                     r.reuse_path = path;
                 }
             } else if (anchored > live) {
-                retire(s);
+                if (slot.fed != slot.anchor && !slot.disposable &&
+                    slot.anchor_path != PrefixReusePath::PrivateResponseReplay) {
+                    store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
+                }
                 executor.restore(s, slot.snapshot);
                 slot.fed     = slot.anchor;
                 slot.media   = slot.anchor_media;
                 reused       = anchored;
-                r.reuse_path = PrefixReusePath::PrivateTurnClosure;
+                r.reuse_path = slot.anchor_path;
             } else if (live > 0) {
                 reused       = live;
                 r.reuse_path = PrefixReusePath::PrivateEndpoint;
@@ -1277,17 +1497,17 @@ struct Inkling2Core::Impl {
         slot.last_used  = ++use_clock;
         slot.disposable = r.disposable;
         r.reused = r.prefilled = reused;
+        if (reused > 0) { place_checkpoint(r, reused); }
         if (drafts > 0) {
             r.speculative.enabled      = true;
-            r.speculative.backend      = dspine         ? SpeculativeBackend::DSpine
-                                         : spark_drafts != 0 ? SpeculativeBackend::DSpark
-                                                             : SpeculativeBackend::None;
+            r.speculative.backend      = dspine || block_drafts != 0 ? backend
+                                                                     : SpeculativeBackend::None;
             r.speculative.draft_window = drafts;
             r.speculative.accepted_per_position.assign(drafts, 0);
-            if (spark_controller) {
+            if (block_controller) {
                 r.speculative.adaptive = true;
                 r.speculative.rounds_per_window.assign(drafts, 0);
-                r.spark_signal.reset();
+                r.block_signal.reset();
             }
         }
         r.prefill_start        = Clock::now();
@@ -1406,6 +1626,20 @@ struct Inkling2Core::Impl {
         if (streaming) { r.cv.notify_all(); }
     }
 
+    // Masks `token` in `count` logit columns from `column` on: -8192 (BF16 0xC600) leaves it no
+    // probability without the non-finite value the samplers refuse (an Inkling 2 response that a
+    // reached thinking budget or the loop guard closed opens no thinking block again).
+    void ban(const Tensor& logits, std::size_t column, std::size_t count,
+             std::optional<TokenId> token, cudaStream_t stream) const {
+        if (!token || *token < 0 || static_cast<std::uint32_t>(*token) >= domain) { return; }
+        for (std::size_t c = column; c < column + count; ++c) {
+            auto* at = static_cast<std::uint16_t*>(logits.data) +
+                       c * static_cast<std::size_t>(logits.ne[0]) + static_cast<std::size_t>(*token);
+            CUDA_CHECK(cudaMemcpyAsync(at, bf16_neg_mask.p, sizeof(std::uint16_t),
+                                       cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+
     void sample(std::span<const SampleRow> rows, std::int32_t purpose, std::span<TokenId> out,
                 std::span<runtime::RawTokenLogprob> logprobs, const Tensor* source = nullptr) {
         const cudaStream_t stream = instance.executor->head_stream();
@@ -1454,6 +1688,7 @@ struct Inkling2Core::Impl {
         const Tensor logical(sample_position.p, DType::I32, {width});
         const Tensor logits =
             source != nullptr ? *source : instance.executor->logits(static_cast<std::uint32_t>(n));
+        for (std::size_t b = 0; b < n; ++b) { ban(logits, b, 1, rows[b].ban_token, stream); }
         const auto* device_configs = static_cast<const ops::SamplingConfig*>(sample_config.p);
         const bool gather = std::any_of(rows.begin(), rows.end(),
                                         [](const SampleRow& row) { return row.logprobs; });
@@ -1558,7 +1793,8 @@ struct Inkling2Core::Impl {
                          .readout  = exec.logprobs && !exec.readout_tokens.empty() &&
                                              r.first_token == Clock::time_point{}
                                          ? &exec.readout_tokens
-                                         : nullptr};
+                                         : nullptr,
+                         .ban_token = r.output.banned_token()};
     }
 
     // --expert-profile-out: every route since warm-up, rewritten at each request boundary.
@@ -1589,6 +1825,7 @@ struct Inkling2Core::Impl {
         result.finish_reason                   = reason;
         result.matched_stop_string             = r.output.matched_stop_string();
         result.thinking                        = r.output.thinking_stats();
+        result.bad_words                       = r.output.bad_words_stats();
         result.thinking.post_thinking_sampling = r.post_thinking;
         result.reused_prompt_tokens            = r.reused;
         result.prefix_reuse_path               = r.reuse_path;
@@ -1604,7 +1841,13 @@ struct Inkling2Core::Impl {
             result.timings.generation_wall_seconds = seconds(r.first_token, r.last_token);
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
-        slots.at(r.slot).request     = nullptr;
+        Slot& held   = slots.at(r.slot);
+        held.request = nullptr;
+        // The session the sequence keeps, which /slots lists under this slot.
+        if (!held.fed.empty()) {
+            result.slot           = static_cast<std::int32_t>(r.slot);
+            result.session_digest = session_digest(held.fed);
+        }
         complete(request, std::move(result));
     }
 
@@ -1627,12 +1870,20 @@ struct Inkling2Core::Impl {
         // it waited (the shared system prompt of requests that arrived together): start there.
         if (reuse_prefixes && r.reusable && r.prefilled == 0) {
             const auto [image, from_store] = find_stored(r);
+            std::vector<TokenId> tokens;
+            std::vector<MediaMark> media;
+            PrefixReusePath path = PrefixReusePath::Root;
             if (from_store > 0) {
-                restore_stored(r.slot, image);
-                slot.fed     = stored[image].tokens;
-                slot.media   = stored[image].media;
-                r.reuse_path = stored[image].path;
+                tokens = store.images()[image].tokens;
+                media  = store.images()[image].media;
+                path   = store.images()[image].path;
+            }
+            if (from_store > 0 && restore_stored(r.slot, tokens, media)) {
+                slot.fed     = std::move(tokens);
+                slot.media   = std::move(media);
+                r.reuse_path = path;
                 r.reused = r.prefilled = from_store;
+                place_checkpoint(r, from_store);
                 std::lock_guard lock(stats_mutex);
                 stats.reused_prompt_tokens += from_store;
             }
@@ -1667,12 +1918,16 @@ struct Inkling2Core::Impl {
         }
         r.prefilled += n;
         r.progress = Clock::now();
+        count_prefill(r, r.prefilled - r.reused, r.progress);
         if (reuse_prefixes && r.reusable &&
             std::binary_search(r.shared_at.begin(), r.shared_at.end(), r.prefilled)) {
-            store_image(r.slot, slot.fed, slot.media, nullptr, PrefixReusePath::SharedStablePrefix);
+            store_image(r.slot, slot.fed, slot.media, nullptr,
+                        r.prefilled == r.checkpoint_at ? PrefixReusePath::PrivateLongAnchor
+                                                       : PrefixReusePath::SharedStablePrefix);
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at && r.prefilled < prompt_n) {
+        if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
             executor.snapshot(r.slot, slot.snapshot);
+            slot.anchor_path = anchor_path(r);
             slot.anchor       = slot.fed;
             slot.anchor_media = slot.media;
         }
@@ -1768,6 +2023,7 @@ struct Inkling2Core::Impl {
             if (slot.fed == r.prompt_tokens) {
                 if (slot.anchor != slot.fed) {
                     executor.snapshot(r.slot, slot.snapshot);
+                    slot.anchor_path = PrefixReusePath::PrivateResponseReplay;
                     slot.anchor       = slot.fed;
                     slot.anchor_media = slot.media;
                 }
@@ -1873,6 +2129,19 @@ struct Inkling2Core::Impl {
         finish_prompt(request);
     }
 
+    // Adds the prompt tokens the request computed since its last count (`computed` in all) and
+    // the time since to the stats, so the throughput line shows a long prompt while it runs.
+    void count_prefill(Request& r, std::uint32_t computed, Clock::time_point now) {
+        const Clock::time_point from = std::max(r.prefill_start, r.prefill_counted_at);
+        std::lock_guard lock(stats_mutex);
+        if (computed > r.prefill_counted) {
+            stats.computed_prefill_tokens += computed - r.prefill_counted;
+            r.prefill_counted = computed;
+        }
+        if (now > from) { stats.prefill_seconds_total += seconds(from, now); }
+        r.prefill_counted_at = now;
+    }
+
     // The prompt is in (and a branched read's branches): the request takes its first token and
     // decodes from there.
     void finish_prompt(const std::shared_ptr<Request>& request) {
@@ -1882,11 +2151,7 @@ struct Inkling2Core::Impl {
         CUDA_CHECK(ninfer::wait_for_stream(executor.head_stream()));
         executor.check_experts();
         r.prefill_end = Clock::now();
-        {
-            std::lock_guard lock(stats_mutex);
-            stats.computed_prefill_tokens += prompt_n - r.reused;
-            stats.prefill_seconds_total += seconds(r.prefill_start, r.prefill_end);
-        }
+        count_prefill(r, prompt_n - r.reused, r.prefill_end);
         const auto& exec = r.options.execution;
         const std::uint32_t capacity =
             effective_output_capacity(exec.requested_output_tokens, max_context, prompt_n);
@@ -1909,7 +2174,7 @@ struct Inkling2Core::Impl {
         // The first token's mask began with the request; when it is not done yet, the prompt's
         // last logits wait for it instead of the engine thread.
         if (r.branches) {
-            accept(request, r.branch_token, &r.branch_record);
+            accept(request, r.branch_token, &r.branch_record, Draws{});
             return;
         }
         if (!mask_ready(r)) {
@@ -1922,7 +2187,9 @@ struct Inkling2Core::Impl {
         runtime::RawTokenLogprob logprob;
         sample(std::span(&row, 1), ops::kSamplePurposePrefill, std::span(&token, 1),
                std::span(&logprob, 1));
-        accept(request, token, row.logprobs ? &logprob : nullptr);
+        const Tensor logits = executor.logits(1);
+        accept(request, token, row.logprobs ? &logprob : nullptr,
+               Draws{.logits = &logits, .purpose = ops::kSamplePurposePrefill});
         next_mask(request);
     }
 
@@ -1930,16 +2197,83 @@ struct Inkling2Core::Impl {
         return slots.at(request->slot).request == request;
     }
 
+    // Where the logits that drew a round's tokens are: token i's in column `column + i` of
+    // `logits`, drawn for `purpose`. A banned word's hold keeps its token's.
+    struct Draws {
+        const Tensor* logits = nullptr;
+        std::size_t column   = 0;
+        std::int32_t purpose = ops::kSamplePurposeDecode;
+    };
+
     // Applies the output policy to a sampled token: publishes what it accepts, then either
     // finishes the request or queues what its next decode step feeds.
     void accept(const std::shared_ptr<Request>& request, TokenId token,
-                const runtime::RawTokenLogprob* logprob) {
+                const runtime::RawTokenLogprob* logprob, const Draws& draws) {
         if (token < 0) { throw_numerical_failure(*request); }
         (void)accept(request, std::span<const TokenId>(&token, 1),
                      logprob != nullptr ? std::span<const runtime::RawTokenLogprob>(logprob, 1)
                                         : std::span<const runtime::RawTokenLogprob>{},
-                     true);
+                     true, draws);
         check_capacity(request);
+    }
+
+    // Banned words: the round's token `index` begins a hold. The request keeps the logits that
+    // drew it and how many tokens its sequence had read before it.
+    void keep_words_hold(Request& r, std::uint32_t index, bool committed, const Draws& draws) {
+        if (draws.logits == nullptr) {
+            throw std::logic_error("a banned word's hold began without the logits of its token");
+        }
+        const std::size_t bytes  = vocab_rows * sizeof(__nv_bfloat16);
+        const std::size_t stride = static_cast<std::size_t>(draws.logits->ne[0]) *
+                                   sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<std::uint8_t*>(hold_logits.p) + std::size_t(r.slot) * bytes,
+            static_cast<const std::uint8_t*>(draws.logits->data) + (draws.column + index) * stride,
+            bytes, cudaMemcpyDeviceToDevice, instance.executor->head_stream()));
+        r.words_fed     = slots[r.slot].fed.size() + (committed ? 0 : 1) + index;
+        r.words_purpose = draws.purpose;
+    }
+
+    // Banned words: takes the request back to the state before generated token `words_rewind`,
+    // the hold's, and draws that position again from the hold's logits once the grammar's mask,
+    // which bans the dropped token there, is ready (next_mask). A speculative round calls it once
+    // it has committed the tokens before the hold.
+    void complete_words_rewind(Request& r) {
+        const std::uint32_t to = *r.words_rewind;
+        r.words_rewind.reset();
+        auto& executor = *instance.executor;
+        Slot& slot     = slots[r.slot];
+        if (!r.words_fed || to > r.generated.size() || slot.fed.size() < *r.words_fed) {
+            throw std::logic_error("banned-word rewind without the hold it returns to");
+        }
+        const std::size_t back_to = *r.words_fed;
+        const std::span<const TokenId> dropped(r.generated.data() + to, r.generated.size() - to);
+        if (r.penalties) {
+            runtime::uncount_tokens(static_cast<std::int32_t*>(token_counts.p) +
+                                        std::size_t(r.slot) * domain,
+                                    dropped, executor.head_stream());
+        }
+        r.budget->release(static_cast<std::uint32_t>(dropped.size()));
+        r.generated.resize(to);
+        if (r.hold_fed && *r.hold_fed > back_to) { r.hold_fed.reset(); }
+        if (slot.fed.size() > back_to) {
+            const auto tokens = static_cast<std::uint32_t>(slot.fed.size() - back_to);
+            if (!executor.rewind(r.slot, tokens)) {
+                throw std::logic_error("Inkling 2 could not return to a banned word's hold");
+            }
+            slot.fed.resize(back_to);
+            r.position -= tokens;
+        }
+        r.feed.clear();
+        const std::size_t bytes = vocab_rows * sizeof(__nv_bfloat16);
+        CUDA_CHECK(cudaMemcpyAsync(
+            static_cast<std::uint8_t*>(saved_logits.p) + std::size_t(r.slot) * bytes,
+            static_cast<const std::uint8_t*>(hold_logits.p) + std::size_t(r.slot) * bytes, bytes,
+            cudaMemcpyDeviceToDevice, executor.head_stream()));
+        r.awaiting_sample  = true;
+        r.awaiting_purpose = r.words_purpose;
+        r.redrawing        = true;
+        r.mask.reset();
     }
 
     // A turn that ended at a stop string: the sequence goes back to what it had read before the
@@ -1968,7 +2302,8 @@ struct Inkling2Core::Impl {
     // `committed`: the sequence has read what the tokens follow; a speculative round, which has
     // yet to read its anchor, commits after the policy has decided.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
-                         std::span<const runtime::RawTokenLogprob> logprobs, bool committed) {
+                         std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
+                         const Draws& draws) {
         Request& r                    = *request;
         const OutputDecision decision = r.output.preview_model(tokens, r.budget->remaining(),
                                                                r.budget->limit_reason(), logprobs);
@@ -2001,6 +2336,25 @@ struct Inkling2Core::Impl {
         if (accepted > 0 && decision.stop_hold_after && *decision.stop_hold_after < accepted) {
             r.hold_fed = slots[r.slot].fed.size() + (committed ? 0 : 1) + *decision.stop_hold_after;
         }
+        if (!decision.bad_words_hold_alive) { r.words_fed.reset(); }
+        if (decision.bad_words_hold_after) {
+            keep_words_hold(r, *decision.bad_words_hold_after, committed, draws);
+        }
+        if (decision.bad_words_rewind) {
+            // A banned word was completed: the output stands at its hold again.
+            r.words_rewind = *decision.bad_words_rewind;
+            if (committed) {
+                // The draw counted the round's token, which the output did not take.
+                if (r.penalties) {
+                    runtime::uncount_tokens(static_cast<std::int32_t*>(token_counts.p) +
+                                                std::size_t(r.slot) * domain,
+                                            tokens.subspan(accepted),
+                                            instance.executor->head_stream());
+                }
+                complete_words_rewind(r);
+            }
+            return accepted;
+        }
         if (decision.finished()) {
             if (decision.stop_cut) {
                 if (committed) {
@@ -2013,6 +2367,21 @@ struct Inkling2Core::Impl {
             return accepted;
         }
         r.feed.assign(1, tokens[accepted > 0 ? accepted - 1 : 0]);
+        if (decision.continuation == ContinuationAction::ApplyTargetControl) {
+            // A reached thinking budget or the loop guard's conclusion closes Inkling's thinking
+            // block: append the control span (<guidance><|end_message|>) to the next step's feed.
+            const auto pending_control = r.output.pending_control_tokens();
+            const std::vector<TokenId> control(pending_control.begin(), pending_control.end());
+            const OutputDecision forced = r.output.preview_control(control, r.budget->remaining());
+            if (forced.accepted_tokens != control.size() || forced.finished()) {
+                throw RequestError(RequestErrorKind::Unavailable,
+                                   "thinking control preview returned an invalid decision");
+            }
+            r.generated.insert(r.generated.end(), control.begin(), control.end());
+            r.budget->commit(static_cast<std::uint32_t>(control.size()));
+            push_events(r, r.output.commit_preview(), std::nullopt);
+            r.feed.insert(r.feed.end(), control.begin(), control.end());
+        }
         if (r.cancelled.load(std::memory_order_acquire)) {
             finish_now(request, FinishReason::Cancelled);
         }
@@ -2031,13 +2400,21 @@ struct Inkling2Core::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
+    // A key of the request that restarts the width controller's and the gate's choices.
+    [[nodiscard]] static std::uint64_t block_cohort(const Request& r) noexcept {
+        return (1469598103934665603ULL ^
+                (static_cast<std::uint64_t>(r.slot) << 32U |
+                 static_cast<std::uint32_t>(r.admitted.time_since_epoch().count()))) *
+               1099511628211ULL;
+    }
+
     // The drafts a round takes while `decoding` requests decode at once. Each verified row routes to
     // its own experts, so the rows a round adds cost more as requests join; Gemma 4's measurement of
     // this on an RTX 3090 (two requests gain with one draft each and lose with three, four lose with
     // one) sets the same bounds here.
-    // The DSpark drafter drafts for one request at a time.
+    // A block drafter drafts for one request at a time.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
-        if (spark_drafts != 0) { return decoding == 1 ? drafts : 0U; }
+        if (block_drafts != 0) { return decoding == 1 ? drafts : 0U; }
         return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
     }
 
@@ -2052,12 +2429,12 @@ struct Inkling2Core::Impl {
         return found;
     }
 
-    // The drafter's proposals of `steps` drafts for each request of `rows` (DSpine's at once,
-    // DSpark's a block each, at most its drafts), each cut after its first draft at or below the
-    // floor.
+    // The drafter's proposals of `steps` drafts for each request of `rows` (DSpine's and DFlash2's
+    // at once, DSpark's a block each, a block drafter's at most its drafts), each cut after its
+    // first draft at or below the floor.
     std::vector<std::vector<TokenId>> drafter_proposals(
         const std::vector<std::shared_ptr<Request>>& rows, std::uint32_t steps) {
-        if (spark_drafts != 0) { steps = std::min(steps, spark_drafts); }
+        if (block_drafts != 0) { steps = std::min(steps, block_drafts); }
         std::vector<std::uint32_t> sequences;
         std::vector<std::int32_t> anchors;
         for (const auto& request : rows) {
@@ -2089,7 +2466,7 @@ struct Inkling2Core::Impl {
     // One step of every decoding request. Those whose context or drafter proposes a continuation
     // run one speculative round together, the rest one batched decode step.
     void decode_step() {
-        std::vector<std::shared_ptr<Request>> batch, speculative, drafting;
+        std::vector<std::shared_ptr<Request>> alone, batch, speculative, drafting;
         std::vector<std::vector<TokenId>> proposals;
         // Which of the round's proposals came from a context lookup.
         std::vector<char> looked_up;
@@ -2099,6 +2476,9 @@ struct Inkling2Core::Impl {
         }
         const std::uint32_t steps = round_drafts(decoding);
         std::vector<std::shared_ptr<Request>> deferred;
+        // The lone request the speculation gate times this step, and its tokens before it.
+        std::shared_ptr<Request> gated;
+        std::size_t gated_tokens = 0;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
             const std::shared_ptr<Request> request = slot.request;
@@ -2112,6 +2492,10 @@ struct Inkling2Core::Impl {
                 }
                 continue;
             }
+            if (request->feed.size() > 1) {
+                alone.push_back(request);
+                continue;
+            }
             if (steps > 0 && speculates(*request)) {
                 std::vector<TokenId> proposal(steps);
                 const std::uint32_t found =
@@ -2123,14 +2507,28 @@ struct Inkling2Core::Impl {
                     looked_up.push_back(1);
                     continue;
                 }
-                if (dspine || (spark_drafts != 0 && request->position + spark_block <= max_context)) {
+                if (dspine || (block_drafts != 0 && request->position + block_width <= max_context)) {
+                    if (block_gate && decoding == 1 && !dspine) {
+                        const std::uint64_t cohort = block_cohort(*request);
+                        if (cohort != block_gate_cohort) {
+                            block_gate->reset();
+                            block_gate_cohort = cohort;
+                        }
+                        gated        = request;
+                        gated_tokens = request->generated.size();
+                        if (!block_gate->speculates()) {
+                            batch.push_back(request);
+                            continue;
+                        }
+                    }
                     drafting.push_back(request);
                     continue;
                 }
             }
             batch.push_back(request);
         }
-        if (batch.empty() && speculative.empty() && drafting.empty() && deferred.empty()) {
+        if (alone.empty() && batch.empty() && speculative.empty() && drafting.empty() &&
+            deferred.empty()) {
             return;
         }
         const auto start = Clock::now();
@@ -2138,26 +2536,22 @@ struct Inkling2Core::Impl {
         // they survive and the round times it has measured at each width; a new request restarts
         // its probe. It measures the rounds that verify all the drafts it picked.
         bool measured = false;
-        spark_round_width = 0;
+        block_round_width = 0;
         if (!drafting.empty()) {
             std::uint32_t width = steps;
-            if (spark_controller && drafting.size() == 1 && batch.empty() && speculative.empty()) {
+            if (block_controller && drafting.size() == 1 && batch.empty() && speculative.empty()) {
                 const Request& r     = *drafting.front();
                 const auto budget    = r.output.model_token_budget_remaining(r.budget->remaining());
                 const std::uint32_t room = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                     {static_cast<std::uint64_t>(budget),
                      static_cast<std::uint64_t>(max_context - r.position), 1U << 20}));
                 const std::uint32_t available = std::min(steps, room > 0 ? room - 1U : 0U);
-                const std::uint64_t cohort =
-                    (1469598103934665603ULL ^
-                     (static_cast<std::uint64_t>(r.slot) << 32U |
-                      static_cast<std::uint32_t>(r.admitted.time_since_epoch().count()))) *
-                    1099511628211ULL;
-                const runtime::MtpAdaptiveSignal* signal = &r.spark_signal;
+                const std::uint64_t cohort               = block_cohort(r);
+                const runtime::MtpAdaptiveSignal* signal = &r.block_signal;
                 width = std::clamp<std::uint32_t>(
-                    spark_controller->select({&signal, 1}, {&available, 1}, {&room, 1}, cohort), 1,
+                    block_controller->select({&signal, 1}, {&available, 1}, {&room, 1}, cohort), 1,
                     steps);
-                spark_round_width = width;
+                block_round_width = width;
             }
             auto drafted = drafter_proposals(drafting, width);
             for (std::size_t j = 0; j < drafting.size(); ++j) {
@@ -2165,22 +2559,53 @@ struct Inkling2Core::Impl {
                     batch.push_back(drafting[j]);
                     continue;
                 }
-                measured = spark_round_width != 0 && drafted[j].size() == width;
+                measured = block_round_width != 0 && drafted[j].size() == width;
                 proposals.push_back(std::move(drafted[j]));
                 speculative.push_back(drafting[j]);
                 looked_up.push_back(0);
             }
         }
         if (!deferred.empty()) { sample_deferred(deferred); }
+        for (const auto& request : alone) {
+            Request& r = *request;
+            if (r.constrained && !r.mask) { schedule_mask(r); }
+            instance.executor->forward(r.slot, r.feed, 1);
+            Slot& slot = slots[r.slot];
+            slot.fed.insert(slot.fed.end(), r.feed.begin(), r.feed.end());
+            r.position += static_cast<std::uint32_t>(r.feed.size());
+            if (!mask_ready(r)) {
+                defer_sample(r, instance.executor->logits(1), 0, ops::kSamplePurposeDecode);
+                continue;
+            }
+            const SampleRow row = sample_row(r);
+            TokenId token       = 0;
+            runtime::RawTokenLogprob logprob;
+            sample(std::span(&row, 1), ops::kSamplePurposeDecode, std::span(&token, 1),
+                   std::span(&logprob, 1));
+            try {
+                if (!mask_usable(request)) { continue; }
+                const Tensor logits = instance.executor->logits(1);
+                accept(request, token, row.logprobs ? &logprob : nullptr, Draws{.logits = &logits});
+                next_mask(request);
+            } catch (...) { fail(request, std::current_exception()); }
+        }
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) { speculative_round(speculative, proposals, looked_up); }
-        if (measured && batch.empty() && deferred.empty()) {
-            spark_controller->observe_execution(1, spark_round_width, seconds(start, Clock::now()));
+        if (measured && batch.empty() && deferred.empty() && alone.empty()) {
+            block_controller->observe_execution(1, block_round_width, seconds(start, Clock::now()));
         }
-        spark_round_width = 0;
+        block_round_width = 0;
+        // A step of the gated request alone: a round, a plain step it chose, or the plain step
+        // after a drafter that proposed nothing, all at the cost of its mode.
+        if (gated && deferred.empty() && alone.empty() && batch.size() + speculative.size() == 1) {
+            const std::size_t now_tokens = gated->generated.size();
+            block_gate->observe(
+                static_cast<std::uint32_t>(now_tokens > gated_tokens ? now_tokens - gated_tokens : 0),
+                seconds(start, Clock::now()));
+        }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
-        stats.decode_row_rounds += batch.size() + speculative.size();
+        stats.decode_row_rounds += alone.size() + batch.size() + speculative.size();
         stats.decode_seconds_total += seconds(start, Clock::now());
     }
 
@@ -2218,11 +2643,13 @@ struct Inkling2Core::Impl {
             sample(rows, purpose, sampled, logprobs, &source);
             for (std::size_t j = 0; j < group.size(); ++j) {
                 group[j]->awaiting_sample = false;
-                if (purpose == ops::kSamplePurposeDecode && drafts > 0) {
+                if (purpose == ops::kSamplePurposeDecode && drafts > 0 && !group[j]->redrawing) {
                     ++group[j]->speculative.fallback_steps;
                 }
+                group[j]->redrawing = false;
                 try {
-                    accept(group[j], sampled[j], rows[j].logprobs ? &logprobs[j] : nullptr);
+                    accept(group[j], sampled[j], rows[j].logprobs ? &logprobs[j] : nullptr,
+                           Draws{.logits = &source, .column = j, .purpose = purpose});
                     next_mask(group[j]);
                 } catch (...) { fail(group[j], std::current_exception()); }
             }
@@ -2278,7 +2705,9 @@ struct Inkling2Core::Impl {
             if (drafts > 0) { ++now[b]->speculative.fallback_steps; }
             try {
                 if (!mask_usable(now[b])) { continue; }
-                accept(now[b], sampled[b], rows[b].logprobs ? &logprobs[b] : nullptr);
+                accept(now[b], sampled[b], rows[b].logprobs ? &logprobs[b] : nullptr,
+                       Draws{.logits = source ? &*source : &logits,
+                             .column = source ? b : columns[b]});
                 next_mask(now[b]);
             } catch (...) { fail(now[b], std::current_exception()); }
         }
@@ -2348,6 +2777,7 @@ struct Inkling2Core::Impl {
         for (std::size_t j = 0; j < b; ++j) {
             if (!batch[j]->constrained) { continue; }
             const std::size_t own = std::min<std::size_t>(draft_extents[j], k);
+            allow_rewinds(*batch[j]);
             column_masks[j] = runtime::GrammarMaskJob::start(
                 *batch[j]->output.grammar_state(), mask_words(),
                 std::vector<TokenId>(proposed.begin() + std::ptrdiff_t(j * k),
@@ -2423,6 +2853,9 @@ struct Inkling2Core::Impl {
                                    stream));
         const auto rows_n         = static_cast<std::int32_t>(b);
         const Tensor logits       = executor.logits(static_cast<std::uint32_t>(verified_columns));
+        for (std::size_t j = 0; j < b; ++j) {
+            ban(logits, std::size_t(starts[j]), widths[j], rows[j].ban_token, stream);
+        }
         const auto* device_config = static_cast<const ops::SamplingConfig*>(sample_config.p);
         const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), rows_n});
         // The tokens' logprob records, from the distributions their columns are drawn from,
@@ -2526,10 +2959,10 @@ struct Inkling2Core::Impl {
                 ++r.speculative.ngram_rounds;
                 r.speculative.ngram_drafted_tokens += draft_extents[j];
                 r.speculative.ngram_accepted_tokens += std::uint32_t(drafts_n);
-            } else if (spark_round_width != 0) {
-                r.spark_signal.observe(draft_extents[j], std::uint32_t(drafts_n));
-                ++r.speculative.rounds_per_window[spark_round_width - 1];
-                if (spark_controller->transitioned()) { ++r.speculative.window_transitions; }
+            } else if (block_round_width != 0) {
+                r.block_signal.observe(draft_extents[j], std::uint32_t(drafts_n));
+                ++r.speculative.rounds_per_window[block_round_width - 1];
+                if (block_controller->transitioned()) { ++r.speculative.window_transitions; }
             }
             for (std::int32_t i = 0; i < drafts_n; ++i) {
                 ++r.speculative.accepted_per_position[i];
@@ -2542,27 +2975,33 @@ struct Inkling2Core::Impl {
                 failed[j] = 1;
             } else {
                 try {
-                    taken = accept(request, run_tokens, records, false);
+                    taken = accept(request, run_tokens, records, false,
+                                   Draws{.logits = &logits, .column = std::size_t(starts[j])});
                 } catch (...) {
                     fail(request, std::current_exception());
                     failed[j] = 1;
                 }
             }
-            // The tokens counted as sampled: those taken, or the first when none was.
-            kept[j] = std::max<std::uint32_t>(taken, 1);
-            if (kept[j] < std::uint32_t(licensed_n) && active(request) && rows[j].counts) {
+            // The tokens counted as sampled: those taken, or the first when none was. A rewind to
+            // a banned word's hold feeds the tokens taken before it and counts only those.
+            const bool rewound = r.words_rewind.has_value();
+            kept[j] = rewound ? taken + 1 : std::max<std::uint32_t>(taken, 1);
+            const std::uint32_t counted = rewound ? taken : kept[j];
+            if (counted < std::uint32_t(licensed_n) && active(request) && rows[j].counts) {
                 // The acceptance counted the whole run; the request keeps only its prefix.
                 const std::size_t at = std::size_t(r.slot) * domain * sizeof(std::int32_t);
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(token_counts.p) + at,
                                            static_cast<const std::byte*>(counts_backup.p) + at,
                                            std::size_t(domain) * sizeof(std::int32_t),
                                            cudaMemcpyDeviceToDevice, stream));
-                const Tensor ids(static_cast<std::int32_t*>(spec_licensed.p) + j * w, DType::I32,
-                                 {static_cast<std::int32_t>(kept[j])});
-                Tensor row_counts(static_cast<std::int32_t*>(token_counts.p) +
-                                      std::size_t(r.slot) * domain,
-                                  DType::I32, {static_cast<std::int32_t>(domain)});
-                ops::increment_token_counts(ids, row_counts, stream);
+                if (counted > 0) {
+                    const Tensor ids(static_cast<std::int32_t*>(spec_licensed.p) + j * w,
+                                     DType::I32, {static_cast<std::int32_t>(counted)});
+                    Tensor row_counts(static_cast<std::int32_t*>(token_counts.p) +
+                                          std::size_t(r.slot) * domain,
+                                      DType::I32, {static_cast<std::int32_t>(domain)});
+                    ops::increment_token_counts(ids, row_counts, stream);
+                }
             }
         }
         executor.commit(sequences, kept);
@@ -2576,8 +3015,12 @@ struct Inkling2Core::Impl {
             r.position += kept[j];
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
+                if (r.words_rewind) { complete_words_rewind(r); }
                 check_capacity(batch[j]);
-            } catch (...) { fail(batch[j], std::current_exception()); }
+            } catch (...) {
+                fail(batch[j], std::current_exception());
+                continue;
+            }
             if (r.constrained) { next_mask(batch[j]); }
         }
     }
@@ -2738,6 +3181,32 @@ void Inkling2Core::stop() noexcept {
     impl_->queue_cv.notify_all();
 }
 
+SessionSlotRecord Inkling2Core::save_slot(std::uint32_t slot, const std::string& expected_digest) {
+    return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        return save_slot_record(*impl_, slot, expected_digest);
+    });
+}
+
+std::pair<std::uint32_t, std::string> Inkling2Core::restore_slot(std::uint32_t slot,
+                                                         std::span<const std::uint8_t> record) {
+    return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        return restore_slot_record(*impl_, slot, record);
+    });
+}
+
+std::uint32_t Inkling2Core::erase_slot(std::uint32_t slot, const std::string& expected_digest) {
+    return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
+        return erase_slot_session(*impl_, slot, expected_digest);
+    });
+}
+
+std::vector<SlotState> Inkling2Core::slot_states() const {
+    std::lock_guard lock(impl_->stats_mutex);
+    std::vector<SlotState> states = impl_->session.published;
+    states.resize(impl_->slots.size());
+    return states;
+}
+
 std::shared_ptr<Inkling2Core::Request>
 Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& budget_out) {
     models::qwen3_5::PreparedPrompt& prompt         = member.prompt;
@@ -2775,6 +3244,9 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         throw std::invalid_argument(
             "structured output requires an Engine started with structured_output");
     }
+    if (!options.execution.bad_words.empty() && !impl_->structured_output) {
+        throw std::invalid_argument("bad_words require an Engine started with structured_output");
+    }
     if (pending_deadline == Clock::time_point{}) {
         pending_deadline = submitted + impl_->pending_timeout;
     }
@@ -2810,14 +3282,35 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
             identity.rewrite_checkpoint->frontier < prompt_n) {
             request->anchor_at = identity.rewrite_checkpoint->frontier;
         }
-        // Shared prefixes worth an image of their own: a structural or declared boundary, not one
-        // the engine merely observed (the prompt's end, a grid point).
+        // Where the template closes the prompt's last message: the turn closure, or the end.
+        const std::uint32_t closed_at = request->anchor_at;
+        // The protocol's default boundary (DefaultAutomatic: OpenAI and Anthropic put it where the
+        // prompt's last message ends) is where a repeat of the prompt resumes, and the next turn
+        // when the template rewrites what follows it. The sequence's anchor moves there: a device
+        // snapshot, copied to the host as an image only when another request takes the sequence.
+        if (!options.execution.branches) {
+            for (const auto& opportunity : data.context_cache.opportunities) {
+                const bool only_default =
+                    has_shared_candidate_evidence(opportunity.evidence,
+                                                  SharedCandidateEvidence::DefaultAutomatic) &&
+                    !has_shared_candidate_evidence(
+                        opportunity.evidence, SharedCandidateEvidence::ExplicitBoundary |
+                                                  SharedCandidateEvidence::RequestedAutomatic |
+                                                  SharedCandidateEvidence::EngineStructural);
+                if (opportunity.kind == PromptCacheMarkerKind::SharedStablePrefix && only_default &&
+                    opportunity.frontier > 0 && opportunity.frontier < request->anchor_at) {
+                    request->anchor_at = opportunity.frontier;
+                }
+            }
+        }
+        // Shared prefixes worth an image of their own: a declared or structural boundary. The
+        // default one at the prompt's end moved the anchor above instead; an image there copied
+        // the whole state to the host on every turn.
         for (const auto& opportunity : data.context_cache.opportunities) {
             const auto evidence   = opportunity.evidence;
             const bool structural = has_shared_candidate_evidence(
                 evidence, SharedCandidateEvidence::ExplicitBoundary |
                               SharedCandidateEvidence::RequestedAutomatic |
-                              SharedCandidateEvidence::DefaultAutomatic |
                               SharedCandidateEvidence::EngineStructural);
             const std::uint32_t frontier = opportunity.frontier;
             if (opportunity.kind == PromptCacheMarkerKind::SharedStablePrefix && structural &&
@@ -2828,6 +3321,14 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         std::sort(request->shared_at.begin(), request->shared_at.end());
         request->shared_at.erase(std::unique(request->shared_at.begin(), request->shared_at.end()),
                                  request->shared_at.end());
+        // The checkpoint lies in the last message as the template closes it: with the anchor
+        // moved inside that closure, the message before it would count as the last one (in a
+        // long system message, a checkpoint and a prompt step more). The moved anchor is a kept
+        // state like the shared ones.
+        request->closed_at          = closed_at;
+        request->message_checkpoint = MessageCheckpoint::at(
+            data.tap_hints.hints, closed_at, Impl::kept_states(*request), request->media);
+        impl_->place_checkpoint(*request, 0);
     }
     request->prompt_summary  = prompt_summary;
     request->prepare_seconds = prepare_seconds;
@@ -2842,7 +3343,7 @@ Inkling2Core::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         impl_->instance.frontend.thinking_control_token_count());
     request->output = impl_->instance.frontend.make_output_session(
         prompt, options.stop, options.output, options.execution.thinking,
-        options.execution.structured_output);
+        options.execution.structured_output, options.execution.bad_words);
     // Strict tool arguments bring a grammar without a structured final format.
     if (request->output.grammar_state() && !impl_->structured_output) {
         throw std::invalid_argument(
@@ -2942,8 +3443,8 @@ MemorySummary Inkling2Core::memory_summary() const {
     out.device      = impl_->device.rank(0).device;
     out.max_context = impl_->max_context;
     out.kv_capacity = impl_->max_context;
-    out.kv_cache    = impl_->kv_cache; // F16 rows either way
-    out.host_kv_capacity_bytes = impl_->host_budget;
+    out.kv_cache    = impl_->kv_cache;
+    out.host_kv_capacity_bytes = impl_->store.host_budget();
     {
         std::lock_guard lock(impl_->stats_mutex);
         out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;

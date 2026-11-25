@@ -320,6 +320,27 @@ int run_tests() {
                               "CLI accepted an invalid --kv-resident");
         }
     }
+    {
+        // --loop-kv: per-pass by default; the lossy modes only when named.
+        const auto loop = [&](std::vector<std::string> tail) {
+            std::vector<std::string> args{"ninfer-cli", "model.ninfer", "--prompt", "x"};
+            args.insert(args.end(), tail.begin(), tail.end());
+            return parse(args).loop_kv;
+        };
+        failures += check(loop({}) == ninfer::LoopKvCache::PerPass &&
+                              loop({"--loop-kv", "last-full"}) == ninfer::LoopKvCache::LastFull &&
+                              loop({"--loop-kv", "last-all"}) == ninfer::LoopKvCache::LastAll &&
+                              loop({"--loop-kv", "last-all", "--loop-kv", "per-pass"}) ==
+                                  ninfer::LoopKvCache::PerPass,
+                          "CLI did not preserve --loop-kv");
+        failures += check(ninfer::cli::usage_text("ninfer-cli").find("--loop-kv") !=
+                              std::string::npos,
+                          "CLI help omits --loop-kv");
+        for (const auto* value : {"last_loop", "", "full"}) {
+            failures += check(rejects([&] { (void)loop({"--loop-kv", value}); }),
+                              "CLI accepted an invalid --loop-kv");
+        }
+    }
     for (const auto* share : {"0", "0.25", "1"}) {
         const auto hybrid = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
             "--expert-residency", "host", "--expert-dma-share", share,
@@ -340,6 +361,13 @@ int run_tests() {
                               fixed_after.hybrid_experts.dma_share == 0.5F,
                           "CLI did not preserve an automatic hybrid DMA share");
     }
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-residency",
+                             "host", "--expert-host-mib", "0"}).hybrid_experts.host_bytes == 0ULL &&
+                          rejects([&] {
+                              (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                           "--expert-host-mib", "-1"});
+                          }),
+                      "CLI did not parse --expert-host-mib");
     for (const auto* share : {"-0.1", "1.1", "nan", "inf", "0.5x", "Auto"}) {
         failures += check(rejects([&] {
             (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x", "--expert-dma-share", share});
@@ -577,6 +605,19 @@ int run_tests() {
     failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"}).kv_cache ==
                           ninfer::KvCacheStorage::BFloat16,
                       "CLI default KV storage changed");
+    // Without --kv-dtype the Engine chooses (Inkling 2: MXFP8); with it, the named storage.
+    failures += check(parse({"ninfer-cli", "model.ninfer", "--prompt", "hello"}).kv_cache_automatic,
+                      "CLI without --kv-dtype did not leave the storage to the Engine");
+    {
+        const ninfer::cli::Options mxfp8 =
+            parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "mxfp8"});
+        failures += check(mxfp8.kv_cache == ninfer::KvCacheStorage::Mxfp8 && !mxfp8.kv_cache_automatic,
+                          "--kv-dtype mxfp8 did not select MXFP8 KV explicitly");
+        failures += check(!parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype",
+                                  "bf16"})
+                               .kv_cache_automatic,
+                          "--kv-dtype bf16 left the storage to the Engine");
+    }
     const ninfer::cli::Options nvfp4 =
         parse({"ninfer-cli", "model.ninfer", "--prompt", "hello", "--kv-dtype", "nvfp4"});
     failures += check(nvfp4.kv_cache == ninfer::KvCacheStorage::Nvfp4Group16,
@@ -896,6 +937,10 @@ int run_tests() {
             (void)parse({"ninfer", "model.ninfer", "--prompt", "x", "--json", "--raw-output"});
         }),
         "raw JSON output should be rejected");
+    const auto banned = parse({"ninfer", "model.ninfer", "--prompt", "x", "--bad-word", "<message",
+                               "--bad-word", " <think"});
+    failures += check(banned.bad_words == std::vector<std::string>{"<message", " <think"},
+                      "CLI --bad-word collects its words in order");
     failures += launch_configuration_tests();
     return failures == 0 ? 0 : 1;
 }

@@ -6,21 +6,32 @@
 //  - gemm_f32 by the GEMV kernel (1..8 rows, strided) and by cuBLAS; gemm_f32_batch's products
 //    equal to gemm_f32's bit for bit.
 //  - The split rows of a short call (mix and residual over one-warp blocks): the row kernel's bits.
-//  - query_post: Q and the relative feature clipped per head and scaled by the full layers' log
-//    factor below and above its floor; kv_post: the short convolutions over the call's rows and
-//    the history ring (decode rows of several sequences, a verification's consecutive rows, a
+//  - attention_inputs: Q and the relative feature clipped per head and scaled by the full layers'
+//    log factor below and above its floor; K and V: the short convolutions over the call's rows
+//    and the history ring (decode rows of several sequences, a verification's consecutive rows, a
 //    prompt chunk after earlier positions), the dynamic taps, K's clip, V's norm, the cache slots
-//    and the history a decode call keeps.
+//    and the history a decode call keeps; MXFP8 planes (a full visit of an mxfp8 run), decoded on
+//    the host from their codes and exponent bytes, within MXFP8's error of the oracle. K and V run
+//    beside the call's Q, whose values equal a launch of Q alone bit for bit.
 //  - attention: relative bias inside its extent only, per-query sinks far below, near and above the
 //    scores, the sigmoid gate; sliding-window rings and full caches, one and many splits, prompt
-//    chunks after cached positions and branch rows; BF16 and q8_1 outputs.
+//    chunks after cached positions and branch rows (their near field on tensor cores, in groups of
+//    32 rows with a short last group), with and without the far field on tensor cores, decode and
+//    verification rows on tensor cores (the SIMT kernels on Volta), verification rows in groups
+//    with the bits of single rows; BF16 and q8_1 outputs.
 //  - residual over plain products, 2^-32 fixed-point sums and weighted pair rows, starting a block
 //    or adding to it, keeping the history, with the next depth mix fused; keep_products and
 //    keep_history.
 //  - route: sigmoid scores, the selection bias, ties broken by the lower id, the weights' scales;
-//    the sorted route of up to eight rows against route and gguf::moe_sort_routes.
+//    the sorted route of up to eight rows against route and gguf::moe_sort_routes; the sums both
+//    launches zero.
 //  - situ_rows: the BF16 middles equal to the host's situ() bit for bit, and within BF16 rounding
-//    of FP64; softcap, f32_to_bf16, place_rows, ring_copy, add_fixed.
+//    of FP64; situ_q8: the bytes of gguf::quantize_vector_activation over situ_rows's middles;
+//    softcap, f32_to_bf16, place_rows, ring_copy, add_fixed.
+//  - bf16_expert_rows (UD-Q8_K_XL's BF16 expert banks): [gate; up] rows from each token's input
+//    and down rows from each pair's own, decode and prompt pair counts, against FP64 sums of the
+//    BF16 values; another device's pairs (-1) keep their rows, and a second call gives the same
+//    bits. bf16_rows_f32: the table's rows exactly.
 //  - the routed experts of a call on the CPU (CpuExperts) against the GPU's vector kernels over
 //    the release's formats (NVFP4 with per-expert scales, Q5_K/Q5_0, Q4_K/Q5_0, IQ4_XS/IQ4_NL): the
 //    same 2^-32 fixed-point sums bit for bit, all on the CPU and half on each (add_fixed).
@@ -43,6 +54,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -449,8 +461,8 @@ void query_case(bool log_scale, const std::vector<int>& positions, float sigma, 
     a.positions       = as<std::int32_t>(d_pos);
     a.q_out           = as<float>(q_out);
     a.r_out           = as<float>(r_out);
-    k::query_post(a, nullptr);
-    sync("query_post");
+    k::attention_inputs(a, k::KvArgs{}, nullptr);
+    sync("attention_inputs (Q)");
     const auto gq = download<float>(q_out, std::size_t(t) * kHeads * kD);
     const auto gr = download<float>(r_out, std::size_t(t) * kHeads * kRel);
     Error eq, er;
@@ -478,7 +490,7 @@ void query_case(bool log_scale, const std::vector<int>& positions, float sigma, 
         }
     }
     report(eq.rel() < 1e-6 && er.rel() < 1e-6,
-           std::string("query_post") + (log_scale ? " with the log factor" : "") + ", sigma " +
+           std::string("Q") + (log_scale ? " with the log factor" : "") + ", sigma " +
                num(sigma) + ", " + std::to_string(clipped) + " clipped heads: q " + num(eq.rel()) +
                ", r " + num(er.rel()));
 }
@@ -529,7 +541,29 @@ int source_row(const RowsCase& c, int t, int lag) {
 
 int physical(const RowsCase& c, int t) { return c.chunk ? c.first + t : c.positions[t]; }
 
-void kv_case(const std::string& name, const RowsCase& c, bool dynamic, std::mt19937& rng) {
+// MXFP8 planes of `slots` positions of each sequence's eight heads: codes, then exponent bytes.
+mi::KvPlaneView mxfp8_plane(DeviceBuffer& codes, DeviceBuffer& scales, int slots) {
+    mi::KvPlaneView view;
+    view.codes      = static_cast<std::uint8_t*>(codes.p);
+    view.scales     = static_cast<std::uint8_t*>(scales.p);
+    view.code_row   = kD;
+    view.scale_row  = kD / 32;
+    view.code_head  = std::int64_t(slots) * view.code_row;
+    view.scale_head = std::int64_t(slots) * view.scale_row;
+    view.code_seq   = view.code_head * kKv;
+    view.scale_seq  = view.scale_head * kKv;
+    view.coding     = mi::KvCoding::Mxfp8;
+    return view;
+}
+
+double e4m3_value(std::uint8_t code) {
+    const int e = (code >> 3) & 15, m = code & 7;
+    const double magnitude = e == 0 ? m * std::ldexp(1.0, -9) : (1.0 + m / 8.0) * std::ldexp(1.0, e - 7);
+    return code & 0x80 ? -magnitude : magnitude;
+}
+
+void kv_case(const std::string& name, const RowsCase& c, bool dynamic, std::mt19937& rng,
+             bool mxfp8 = false) {
     const int t = int(c.positions.size());
     const int sequences = c.sequences.empty() ? 1 : *std::max_element(c.sequences.begin(), c.sequences.end()) + 1;
     const int channels = kKv * kD;
@@ -572,12 +606,66 @@ void kv_case(const std::string& name, const RowsCase& c, bool dynamic, std::mt19
     a.seq_stride  = seq_stride;
     a.head_stride = head_stride;
     a.ring        = 0;
-    k::kv_post(a, nullptr);
-    sync("kv_post");
-    const auto got_k  = download<__half>(kc, std::size_t(sequences) * seq_stride);
-    const auto got_v  = download<__half>(vc, std::size_t(sequences) * seq_stride);
+    // MXFP8 planes of every position (the cache's halves stay zero), read back as values below.
+    DeviceBuffer mk(mxfp8 ? std::size_t(sequences) * kKv * ring * kD : 16),
+        mks(mxfp8 ? std::size_t(sequences) * kKv * ring * 4 : 16), mv(mk.bytes), mvs(mks.bytes);
+    if (mxfp8) {
+        a.k_plane = mxfp8_plane(mk, mks, ring);
+        a.v_plane = mxfp8_plane(mv, mvs, ring);
+    }
+    // The call's Q in the same launch, then alone: the same bits.
+    const std::int64_t q_stride = 2 * kHeads * kD + kHeads * kRel;
+    const auto qgr = normal(std::size_t(t) * q_stride, 2.0f, rng);
+    const std::vector<float> ones(kHeads * kD, 1.0f);
+    DeviceBuffer d_qgr = upload(qgr), d_ones = upload(ones),
+                 q_both(std::size_t(t) * kHeads * kD * 4),
+                 r_both(std::size_t(t) * kHeads * kRel * 4), q_alone(q_both.bytes),
+                 r_alone(r_both.bytes);
+    k::QueryArgs q;
+    q.qgr             = as<float>(d_qgr);
+    q.stride          = q_stride;
+    q.relative_column = 2 * kHeads * kD;
+    q.tokens          = t;
+    q.heads           = kHeads;
+    q.query_clip      = as<float>(d_ones);
+    q.relative_clip   = as<float>(d_ones);
+    q.qk_clip         = kQkClip;
+    q.rel_clip        = kRelClip;
+    q.log_scale       = true;
+    q.alpha           = 0.1f;
+    q.floor           = 4.0f;
+    q.positions       = rows.rows.positions;
+    q.q_out           = as<float>(q_both);
+    q.r_out           = as<float>(r_both);
+    k::attention_inputs(q, a, nullptr);
+    sync("attention_inputs");
+    q.q_out = as<float>(q_alone);
+    q.r_out = as<float>(r_alone);
+    k::attention_inputs(q, k::KvArgs{}, nullptr);
+    sync("attention_inputs (Q alone)");
+    const bool q_same = download<float>(q_both, std::size_t(t) * kHeads * kD) ==
+                            download<float>(q_alone, std::size_t(t) * kHeads * kD) &&
+                        download<float>(r_both, std::size_t(t) * kHeads * kRel) ==
+                            download<float>(r_alone, std::size_t(t) * kHeads * kRel);
+    auto got_k        = download<__half>(kc, std::size_t(sequences) * seq_stride);
+    auto got_v        = download<__half>(vc, std::size_t(sequences) * seq_stride);
     const auto kept_k = download<float>(d_kh, std::size_t(sequences) * seq_hist);
     const auto kept_v = download<float>(d_vh, std::size_t(sequences) * seq_hist);
+    std::vector<double> plane_k, plane_v; // the planes' values in the cache's layout
+    if (mxfp8) {
+        const auto codes_k  = download<std::uint8_t>(mk, mk.bytes), codes_v = download<std::uint8_t>(mv, mv.bytes);
+        const auto scales_k = download<std::uint8_t>(mks, mks.bytes), scales_v = download<std::uint8_t>(mvs, mvs.bytes);
+        plane_k.resize(got_k.size());
+        plane_v.resize(got_v.size());
+        for (std::size_t i = 0; i < plane_k.size(); ++i) {
+            plane_k[i] = e4m3_value(codes_k[i]) * std::ldexp(1.0, scales_k[i / 32] - 127);
+            plane_v[i] = e4m3_value(codes_v[i]) * std::ldexp(1.0, scales_v[i / 32] - 127);
+        }
+    }
+    const auto stored = [&](bool key, std::int64_t at) {
+        if (mxfp8) { return key ? plane_k[std::size_t(at)] : plane_v[std::size_t(at)]; }
+        return double(__half2float(key ? got_k[std::size_t(at)] : got_v[std::size_t(at)]));
+    };
     Error ek, ev;
     int clipped = 0;
     std::size_t kept_wrong = 0;
@@ -615,8 +703,8 @@ void kv_case(const std::string& name, const RowsCase& c, bool dynamic, std::mt19
             const double vs = rms_scale(vv.data(), kD, kEps);
             const std::int64_t at = s * seq_stride + h * head_stride + std::int64_t(physical(c, r)) * kD;
             for (int d = 0; d < kD; ++d) {
-                ek.add(__half2float(got_k[at + d]), kk[d] * f);
-                ev.add(__half2float(got_v[at + d]), vv[d] * vs);
+                ek.add(stored(true, at + d), kk[d] * f);
+                ev.add(stored(false, at + d), vv[d] * vs);
             }
         }
         if (!c.chunk) {
@@ -627,10 +715,14 @@ void kv_case(const std::string& name, const RowsCase& c, bool dynamic, std::mt19
             }
         }
     }
-    report(ek.rel() < 1e-3 && ev.rel() < 1e-3 && kept_wrong == 0,
-           "kv_post " + name + (dynamic ? " with dynamic taps" : "") + ", " + std::to_string(clipped) +
+    // MXFP8 keeps three bits of each value's significand: a relative error near 2^-4 / sqrt(3).
+    const double bound = mxfp8 ? 4e-2 : 1e-3;
+    report(ek.rel() < bound && ev.rel() < bound && kept_wrong == 0 && q_same,
+           "K and V " + name + (dynamic ? " with dynamic taps" : "") +
+               (mxfp8 ? ", MXFP8 planes" : "") + ", " + std::to_string(clipped) +
                " clipped heads: K " + num(ek.rel()) + ", V " + num(ev.rel()) +
-               (c.chunk ? "" : ", history values wrong " + std::to_string(kept_wrong)));
+               (c.chunk ? "" : ", history values wrong " + std::to_string(kept_wrong)) +
+               (q_same ? "; Q beside them as alone" : "; Q beside them differs"));
 }
 
 // ---- Attention ----------------------------------------------------------------------------------
@@ -640,6 +732,8 @@ struct AttentionCase {
     RowsCase rows;
     int ring = 0, window = 0, splits = 1;
     float sink_offset = 0.0f;
+    bool far = false; // a full visit's chunk: its far field on tensor cores (AttentionArgs::far)
+    int row_group = 1; // a full visit's decode or verification rows grouped (AttentionArgs::row_group)
 };
 
 void attention_case(const AttentionCase& c, std::mt19937& rng) {
@@ -667,6 +761,7 @@ void attention_case(const AttentionCase& c, std::mt19937& rng) {
     DeviceBuffer dk = upload(kc), dv = upload(vc), dq = upload(q), dr = upload(r), dt = upload(table),
                  dg = upload(gate), ds = upload(sinks),
                  partial(k::attention_workspace_floats(t, kHeads, c.splits) * 4),
+                 far(k::attention_workspace_floats(t, kHeads, 1) * 4),
                  out(std::size_t(t) * kHeads * kD * 2),
                  q8(std::size_t(t) * kHeads * kD + std::size_t(t) * (kHeads * kD / 32) * 4);
     RowsDevice rows(rc);
@@ -689,6 +784,8 @@ void attention_case(const AttentionCase& c, std::mt19937& rng) {
     a.scale       = scale;
     a.splits      = c.splits;
     a.partial     = as<float>(partial);
+    a.far         = c.far ? as<float>(far) : nullptr;
+    a.row_group   = c.row_group;
     a.gate        = as<float>(dg);
     a.gate_stride = gate_stride;
     a.out         = as<bf16>(out);
@@ -705,6 +802,25 @@ void attention_case(const AttentionCase& c, std::mt19937& rng) {
     std::vector<half2> got_d(std::size_t(t) * (width / 32));
     check(cudaMemcpy(got_q.data(), a.out_q.qs, got_q.size(), cudaMemcpyDeviceToHost), "q8 qs");
     check(cudaMemcpy(got_d.data(), a.out_q.ds, got_d.size() * 4, cudaMemcpyDeviceToHost), "q8 ds");
+    // Grouped rows give each row the bits of a block of its own.
+    std::size_t differ = 0;
+    if (c.row_group > 1) {
+        a.row_group = 1;
+        k::attention(a, nullptr);
+        sync("attention q8, single rows");
+        std::vector<std::int8_t> one_q(got_q.size());
+        std::vector<half2> one_d(got_d.size());
+        check(cudaMemcpy(one_q.data(), a.out_q.qs, one_q.size(), cudaMemcpyDeviceToHost), "q8 qs");
+        check(cudaMemcpy(one_d.data(), a.out_q.ds, one_d.size() * 4, cudaMemcpyDeviceToHost), "q8 ds");
+        a.out_q = {};
+        a.out   = as<bf16>(out);
+        k::attention(a, nullptr);
+        sync("attention, single rows");
+        const auto one = download<bf16>(out, std::size_t(t) * kHeads * kD);
+        differ += std::memcmp(one.data(), got.data(), got.size() * sizeof(bf16)) != 0;
+        differ += std::memcmp(one_q.data(), got_q.data(), got_q.size()) != 0;
+        differ += std::memcmp(one_d.data(), got_d.data(), got_d.size() * sizeof(half2)) != 0;
+    }
 
     const int group = kHeads / kKv;
     Error eb, eq;
@@ -759,11 +875,149 @@ void attention_case(const AttentionCase& c, std::mt19937& rng) {
             }
         }
     }
-    report(eb.rel() < 6e-3 && eq.rel() < 1.5e-2,
+    report(eb.rel() < 6e-3 && eq.rel() < 1.5e-2 && differ == 0,
            "attention " + c.name + ", splits " + std::to_string(c.splits) +
-               (c.sink_offset != 0.0f ? ", sinks " + num(c.sink_offset) : "") + " (" +
+               (c.sink_offset != 0.0f ? ", sinks " + num(c.sink_offset) : "") +
+               (c.far ? ", far field" : "") +
+               (c.row_group > 1 ? ", rows in groups of " + std::to_string(c.row_group) +
+                                      (differ == 0 ? " (single rows' bits)" : " (bits differ)")
+                                : "") +
+               " (" +
                std::to_string(biased) + " biased, " + std::to_string(unbiased) +
                " unbiased scores): bf16 " + num(eb.rel()) + ", q8_1 " + num(eq.rel()));
+}
+
+// Verification rows of one sequence (two to four consecutive positions, grouped as the executor
+// groups a full visit's rows) against each row alone, as a decode step at its position computes
+// it, at every position of [first, first + count): the same bits, FP32 partials of every active
+// split and BF16 output (splits > 1) or BF16 and q8_1 outputs (one split), so that speculative
+// decoding keeps the text of plain decoding. On an RTX 5090 every grouped row's partials differed
+// while the compiler was free to contract the grouped kernel's products and sums in another order.
+void attention_rows_case(int first, int count, int splits, std::mt19937& rng) {
+    constexpr int kMax = 4;
+    const int slots = first + count + kMax, width = kHeads * kD;
+    const std::int64_t head_stride = std::int64_t(slots) * kD;
+    std::vector<__half> kc(std::size_t(kKv) * head_stride), vc(kc.size());
+    {
+        std::normal_distribution<float> n(0.0f, 1.0f);
+        for (auto& v : kc) { v = __float2half(1.5f * n(rng)); }
+        for (auto& v : vc) { v = __float2half(n(rng)); }
+    }
+    const auto q     = normal(std::size_t(kMax) * width, 0.6f, rng);
+    const auto r     = normal(std::size_t(kMax) * kHeads * kRel, 1.0f, rng);
+    const auto table = normal(std::size_t(kExtent) * kRel, 1.0f, rng);
+    const auto gate  = normal(std::size_t(kMax) * width, 1.0f, rng);
+    const auto sinks = normal(std::size_t(kMax) * kHeads, 2.0f, rng);
+    const std::size_t partial_floats = k::attention_workspace_floats(kMax, kHeads, splits);
+    const std::size_t q8_bytes = std::size_t(kMax) * width + std::size_t(kMax) * (width / 32) * 4;
+    DeviceBuffer dk = upload(kc), dv = upload(vc), dq = upload(q), dr = upload(r),
+                 dt = upload(table), dg = upload(gate), ds = upload(sinks), positions(kMax * 4),
+                 partial(partial_floats * 4), out(std::size_t(kMax) * width * 2), q8(q8_bytes);
+    k::AttentionArgs a;
+    a.rows.positions = as<std::int32_t>(positions);
+    a.q              = as<float>(dq);
+    a.r              = as<float>(dr);
+    a.sinks          = as<float>(ds);
+    a.sink_stride    = kHeads;
+    a.table          = as<float>(dt);
+    a.extent         = kExtent;
+    a.k_cache        = as<__half>(dk);
+    a.v_cache        = as<__half>(dv);
+    a.seq_stride     = std::int64_t(kKv) * head_stride;
+    a.head_stride    = head_stride;
+    a.query_heads    = kHeads;
+    a.kv_heads       = kKv;
+    a.scale          = 1.0f / std::sqrt(float(kD));
+    a.splits         = splits;
+    a.partial        = as<float>(partial);
+    a.gate           = as<float>(dg);
+    a.gate_stride    = width;
+    // A call's values for its rows: the active splits' partials (O, then m and l) and the BF16
+    // output, or the BF16 and q8_1 outputs.
+    struct Got {
+        std::vector<float> o, ml;
+        std::vector<bf16> y;
+        std::vector<std::int8_t> qs;
+        std::vector<half2> qd;
+    };
+    const auto call = [&](k::AttentionArgs b, int row_first) {
+        Got g;
+        const int t = b.rows.tokens;
+        b.rows.positions += row_first;
+        b.q += std::int64_t(row_first) * width;
+        b.r += std::int64_t(row_first) * kHeads * kRel;
+        b.sinks += std::int64_t(row_first) * kHeads;
+        b.gate += std::int64_t(row_first) * width;
+        b.out = as<bf16>(out);
+        k::attention(b, nullptr);
+        sync("attention rows");
+        g.y = download<bf16>(out, std::size_t(t) * width);
+        if (splits > 1) {
+            const auto all = download<float>(partial, partial_floats);
+            const std::size_t n = std::size_t(t) * kHeads * splits;
+            g.o.assign(all.begin(), all.begin() + std::ptrdiff_t(n * kD));
+            g.ml.assign(all.begin() + std::ptrdiff_t(n * kD),
+                        all.begin() + std::ptrdiff_t(n * kD + 2 * n));
+        } else {
+            b.out      = nullptr;
+            b.out_q.qs = as<std::int8_t>(q8);
+            b.out_q.ds = reinterpret_cast<half2*>(as<std::uint8_t>(q8) + std::size_t(t) * width);
+            k::attention(b, nullptr);
+            sync("attention rows q8");
+            g.qs.resize(std::size_t(t) * width);
+            g.qd.resize(std::size_t(t) * (width / 32));
+            check(cudaMemcpy(g.qs.data(), b.out_q.qs, g.qs.size(), cudaMemcpyDeviceToHost),
+                  "q8 qs");
+            check(cudaMemcpy(g.qd.data(), b.out_q.ds, g.qd.size() * 4, cudaMemcpyDeviceToHost),
+                  "q8 ds");
+        }
+        return g;
+    };
+    // Row t of `many` against row 0 of `one`.
+    const auto equal = [&](const Got& many, int t, const Got& one, int keys) {
+        const int active = std::min(splits, std::max(1, (keys + 63) / 64));
+        for (int h = 0; h < kHeads; ++h) {
+            for (int s = 0; s < (splits > 1 ? active : 0); ++s) {
+                const std::size_t i = (std::size_t(t) * kHeads + h) * splits + s;
+                const std::size_t j = std::size_t(h) * splits + s;
+                if (std::memcmp(&many.o[i * kD], &one.o[j * kD], kD * 4) != 0 ||
+                    std::memcmp(&many.ml[2 * i], &one.ml[2 * j], 8) != 0) {
+                    return false;
+                }
+            }
+        }
+        const std::size_t row = std::size_t(t) * width;
+        if (std::memcmp(&many.y[row], one.y.data(), width * sizeof(bf16)) != 0) { return false; }
+        return splits > 1 || (std::memcmp(&many.qs[row], one.qs.data(), width) == 0 &&
+                              std::memcmp(&many.qd[row / 32], one.qd.data(), width / 32 * 4) == 0);
+    };
+    int rows = 0, differ = 0;
+    for (int p = first; p < first + count; ++p) {
+        std::vector<std::int32_t> pos(kMax);
+        for (int t = 0; t < kMax; ++t) { pos[t] = p + t; }
+        positions.copy_from_host(pos.data(), pos.size() * 4);
+        std::vector<Got> alone;
+        for (int t = 0; t < kMax; ++t) {
+            k::AttentionArgs b = a;
+            b.rows.tokens      = 1;
+            alone.push_back(call(b, t));
+        }
+        for (int n = 2; n <= kMax; ++n) {
+            k::AttentionArgs b = a;
+            b.rows.tokens      = n;
+            b.row_group        = n;
+            b.row_groups       = 1;
+            const Got grouped  = call(b, 0);
+            for (int t = 0; t < n; ++t) {
+                ++rows;
+                differ += equal(grouped, t, alone[t], p + t + 1) ? 0 : 1;
+            }
+        }
+    }
+    report(differ == 0, "attention, verification rows of 2-4 positions at " +
+                            std::to_string(first) + ".." + std::to_string(first + count - 1) +
+                            ", splits " + std::to_string(splits) + ": " + std::to_string(differ) +
+                            " of " + std::to_string(rows) + " rows differ from a decode row");
 }
 
 // ---- Residual updates ---------------------------------------------------------------------------
@@ -954,8 +1208,19 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
     a.ids           = as<std::int32_t>(ids);
     a.weights       = as<float>(weights);
     a.pair_scale    = as<float>(pair);
+    // The call's fixed-point sums, filled with ones: the launch zeroes them.
+    const std::size_t sum_count = std::size_t(tokens) * kHidden;
+    DeviceBuffer sums(sum_count * 8);
+    check(cudaMemset(sums.p, 0xFF, sums.bytes), "fill the sums");
+    a.zero       = static_cast<unsigned long long*>(sums.p);
+    a.zero_count = std::int64_t(sum_count);
+    const auto zeroed = [&] {
+        const auto v = download<unsigned long long>(sums, sum_count);
+        return std::all_of(v.begin(), v.end(), [](unsigned long long x) { return x == 0; });
+    };
     k::route(a, nullptr);
     sync("route");
+    const bool route_zeroed = zeroed();
     const auto gi = download<std::int32_t>(ids, std::size_t(tokens) * kTopK);
     const auto gw = download<float>(weights, std::size_t(tokens) * kTopK);
     const auto gp = download<float>(pair, std::size_t(tokens) * kTopK);
@@ -986,10 +1251,11 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
             wrong += gp[at] != (scales ? gu_scale[x] : 1.0f) ? 1 : 0;
         }
     }
-    report(wrong == 0 && e.rel() < 1e-6 && gi[0] == 3 && gi[1] == 9,
+    report(wrong == 0 && e.rel() < 1e-6 && gi[0] == 3 && gi[1] == 9 && route_zeroed,
            "route " + std::to_string(tokens) + " row(s)" + (scales ? " with expert scales" : "") +
                ": " + std::to_string(wrong) + " wrong, weights " + num(e.rel()) +
-               (near ? ", " + std::to_string(near) + " near ties skipped" : ""));
+               (near ? ", " + std::to_string(near) + " near ties skipped" : "") +
+               (route_zeroed ? ", sums zeroed" : ", sums NOT zeroed"));
     if (tokens > k::kSortedRouteRows) { return; }
 
     // The sorted route: the same choices and weights, and the pairs grouped as
@@ -1012,8 +1278,10 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
                                   const_cast<std::int32_t*>(view.active_count),
                                   const_cast<std::int32_t*>(view.tile_count),
                                   const_cast<std::int32_t*>(view.tiles), view.tile_capacity};
+    check(cudaMemset(sums.p, 0xFF, sums.bytes), "fill the sums");
     k::route(b, nullptr);
     sync("sorted route");
+    const bool sorted_zeroed = zeroed();
     const auto fetch = [](const std::int32_t* p, std::size_t n) {
         std::vector<std::int32_t> v(n);
         check(cudaMemcpy(v.data(), p, n * 4, cudaMemcpyDeviceToHost), "routing copy");
@@ -1037,9 +1305,11 @@ void route_case(int tokens, bool scales, std::mt19937& rng) {
                       same_bits(download<float>(weights2, pairs), gw) &&
                       same_bits(download<float>(pair2, pairs), gp) && wb == gb && ws == gs &&
                       wc == gc && wa == ga && tiles;
-    report(same, "sorted route " + std::to_string(tokens) + " row(s): choices, weights and the "
-                     "pairs by expert " + (same ? "as route and moe_sort_routes give them"
-                                                : "DIFFER from route and moe_sort_routes"));
+    report(same && sorted_zeroed,
+           "sorted route " + std::to_string(tokens) + " row(s): choices, weights and the pairs by "
+           "expert " + (same ? "as route and moe_sort_routes give them"
+                             : "DIFFER from route and moe_sort_routes") +
+               (sorted_zeroed ? ", sums zeroed" : ", sums NOT zeroed"));
 }
 
 // ---- SiTU and the elementwise kernels -----------------------------------------------------------
@@ -1080,6 +1350,102 @@ void situ_case(std::mt19937& rng) {
     report(differ == 0 && worst <= 1.01, "situ_rows: " + std::to_string(differ) +
                                              " middles differ from the host's, worst error " +
                                              num(worst) + " BF16 steps");
+
+    // situ_q8: the bytes gguf::quantize_vector_activation writes from those middles.
+    const std::size_t act_bytes = gguf::vector_activation_bytes(kWidth, pairs);
+    const std::size_t scales_at = gguf::vector_activation_scales_offset(kWidth, pairs);
+    DeviceBuffer want_q(act_bytes), got_q(act_bytes);
+    check(cudaMemset(want_q.p, 0, act_bytes), "zero the activation");
+    check(cudaMemset(got_q.p, 0, act_bytes), "zero the activation");
+    gguf::quantize_vector_activation(as<bf16>(out), kWidth, pairs, nullptr, want_q.p, nullptr);
+    k::situ_q8(as<float>(d_gu), stride, pairs, kWidth, as<float>(d_s), gate_cap, up_cap,
+               static_cast<std::int8_t*>(got_q.p),
+               reinterpret_cast<half2*>(static_cast<std::byte*>(got_q.p) + scales_at), nullptr);
+    sync("situ_q8");
+    const bool q8_same = download<std::uint8_t>(want_q, act_bytes) ==
+                         download<std::uint8_t>(got_q, act_bytes);
+    report(q8_same, std::string("situ_q8: ") + (q8_same ? "the same bytes as" : "DIFFERS from") +
+                        " quantize_vector_activation over situ_rows");
+}
+
+// BF16 experts: `experts` banks of `rows` x `k` BF16 rows, the pairs of `tokens` tokens (top 8 of
+// the banks, some marked -1 as another device's), inputs per token (x_div 8) or per pair (1).
+void bf16_experts_case(int tokens, int rows, int k_, int x_div, int experts, std::mt19937& rng) {
+    const int pairs = tokens * kTopK, inputs = x_div == 1 ? pairs : tokens;
+    std::vector<std::int32_t> ids(pairs);
+    std::vector<int> order(experts);
+    std::iota(order.begin(), order.end(), 0);
+    for (int t = 0; t < tokens; ++t) {
+        std::shuffle(order.begin(), order.end(), rng);
+        for (int j = 0; j < kTopK; ++j) { ids[t * kTopK + j] = order[j]; }
+    }
+    for (int p = 5; p < pairs; p += 11) { ids[p] = -1; }
+    std::vector<bf16> w(std::size_t(experts) * rows * k_), x(std::size_t(inputs) * k_);
+    {
+        const auto wf = normal(w.size(), 0.05f, rng), xf = normal(x.size(), 1.0f, rng);
+        for (std::size_t i = 0; i < w.size(); ++i) { w[i] = __float2bfloat16(wf[i]); }
+        for (std::size_t i = 0; i < x.size(); ++i) { x[i] = __float2bfloat16(xf[i]); }
+    }
+    DeviceBuffer d_w = upload(w), d_x = upload(x), d_ids = upload(ids);
+    std::vector<const void*> table(experts);
+    for (int e = 0; e < experts; ++e) { table[e] = as<bf16>(d_w) + std::int64_t(e) * rows * k_; }
+    DeviceBuffer d_table = upload(table);
+    DeviceBuffer space(gguf::moe_routing_bytes(experts, pairs));
+    const gguf::MoeRouting routing =
+        gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, experts, space.p, nullptr);
+    const float sentinel = 12345.0f;
+    const std::vector<float> fill(std::size_t(pairs) * rows, sentinel);
+    DeviceBuffer out = upload(fill);
+    const auto run = [&] {
+        k::bf16_expert_rows(static_cast<const void* const*>(d_table.p), rows, k_, routing.bounds,
+                            routing.sorted, routing.active, routing.active_count,
+                            std::min(pairs, experts), as<bf16>(d_x), x_div, as<float>(out), nullptr);
+        sync("bf16_expert_rows");
+        return download<float>(out, std::size_t(pairs) * rows);
+    };
+    const auto got = run(), again = run();
+    // A prompt call checks every 13th row; decode calls check them all.
+    const int step = pairs > 64 ? 13 : 1;
+    Error e;
+    std::size_t kept_wrong = 0;
+    for (int p = 0; p < pairs; ++p) {
+        if (ids[p] < 0) {
+            for (int r = 0; r < rows; ++r) { kept_wrong += got[std::size_t(p) * rows + r] != sentinel; }
+            continue;
+        }
+        const bf16* xp = x.data() + std::size_t(x_div == 1 ? p : p / kTopK) * k_;
+        const bf16* we = w.data() + std::size_t(ids[p]) * rows * k_;
+        for (int r = 0; r < rows; r += step) {
+            double sum = 0;
+            for (int j = 0; j < k_; ++j) {
+                sum += double(__bfloat162float(we[std::size_t(r) * k_ + j])) *
+                       double(__bfloat162float(xp[j]));
+            }
+            e.add(got[std::size_t(p) * rows + r], sum);
+        }
+    }
+    report(e.rel() < 2e-6 && kept_wrong == 0 && same_bits(got, again),
+           "bf16_expert_rows " + std::to_string(rows) + "x" + std::to_string(k_) + ", " +
+               std::to_string(pairs) + " pairs over " + std::to_string(experts) + " experts (x per " +
+               (x_div == 1 ? "pair" : "token") + "): rel " + num(e.rel()) + ", " +
+               std::to_string(kept_wrong) + " foreign rows changed");
+
+    // bf16_rows_f32 of some table rows (the expert bank as a [experts rows][k] table).
+    const std::vector<std::int32_t> pick{0, 7, rows * experts - 1, 3};
+    DeviceBuffer d_pick = upload(pick), d_rows(pick.size() * std::size_t(k_ + 16) * 4);
+    k::bf16_rows_f32(as<bf16>(d_w), k_, as<std::int32_t>(d_pick), int(pick.size()),
+                     as<float>(d_rows), k_ + 16, nullptr);
+    sync("bf16_rows_f32");
+    const auto table_rows = download<float>(d_rows, pick.size() * std::size_t(k_ + 16));
+    std::size_t wrong = 0;
+    for (std::size_t i = 0; i < pick.size(); ++i) {
+        for (int j = 0; j < k_; ++j) {
+            wrong += table_rows[i * (k_ + 16) + j] !=
+                     __bfloat162float(w[std::size_t(pick[i]) * k_ + j]);
+        }
+    }
+    report(wrong == 0, "bf16_rows_f32 of " + std::to_string(pick.size()) + " rows of width " +
+                           std::to_string(k_) + ": " + std::to_string(wrong) + " values differ");
 }
 
 void elementwise_case(std::mt19937& rng) {
@@ -1381,6 +1747,9 @@ int main() {
             kv_case("chunk at position 0", origin, dynamic, rng);
             kv_case("branches", branches, dynamic, rng);
         }
+        kv_case("decode rows", decode, true, rng, true);
+        kv_case("verification rows", verify, true, rng, true);
+        kv_case("prompt chunk", chunk, true, rng, true);
 
         const int ring = kWindow + 64;
         attention_case({"window ring, decode", {{5, 1100, 3000}, {0, 1, 2}}, ring, kWindow, 1}, rng);
@@ -1388,13 +1757,42 @@ int main() {
         attention_case({"full cache, decode", {{0, 900, 1500}, {0, 1, 2}}, 0, 0, 1}, rng);
         attention_case({"full cache, decode", {{0, 900, 1500}, {0, 1, 2}}, 0, 0, 48}, rng);
         attention_case({"full cache, verification", {{2000, 2001, 2002, 2003}, {0, 0, 0, 0}}, 0, 0, 16}, rng);
+        // Grouped verification rows: one group, groups across two sequences, rows whose keys
+        // split into different counts (126-129 at 16 splits) and lengths (8,191-8,194 at 128).
+        attention_case({"full cache, verification", {{2000, 2001, 2002, 2003}, {0, 0, 0, 0}}, 0, 0, 16, 0.0f, false, 4}, rng);
+        attention_case({"full cache, verification", {{2000, 2001, 2002, 1500, 1501, 1502, 1503, 1504}, {0, 0, 0, 1, 1, 1, 1, 1}}, 0, 0, 128, 0.0f, false, 4}, rng);
+        attention_case({"full cache, verification", {{126, 127, 128, 129}, {0, 0, 0, 0}}, 0, 0, 16, 0.0f, false, 4}, rng);
+        attention_case({"full cache, verification", {{8190, 8191, 8192, 8193}, {0, 0, 0, 0}}, 0, 0, 128, 0.0f, false, 4}, rng);
+        attention_case({"full cache, verification", {{3000, 3001}, {0, 0}}, 0, 0, 128, -30.0f, false, 2}, rng);
+        // More splits than the combine's 128 threads: 300 at 20,000 keys, 512 at 40,000.
+        attention_case({"full cache, decode", {{20000}, {0}}, 0, 0, 300}, rng);
+        attention_case({"full cache, verification", {{40000, 40001, 40002}, {0, 0, 0}}, 0, 0, 512, 0.0f, false, 3}, rng);
         attention_case({"window ring, verification", {{2000, 2001, 2002}, {0, 0, 0}}, ring, kWindow, 4}, rng);
+        // Every position of a span: 16 splits (partials) and one (the outputs).
+        attention_rows_case(2000, 200, 16, rng);
+        attention_rows_case(1200, 48, 1, rng);
         attention_case({"full cache, decode", {{700, 1300}, {0, 1}}, 0, 0, 7, -30.0f}, rng);
         attention_case({"full cache, decode", {{700, 1300}, {0, 1}}, 0, 0, 7, 12.0f}, rng);
         attention_case({"window ring, chunk after 1100", {iota(1100, 37), {}, true, 1100}, ring, kWindow, 1}, rng);
+        // Prompt chunks of several 32-row groups (the tensor-core near field), the last one short.
+        attention_case({"window ring, chunk after 2000", {iota(2000, 60), {}, true, 2000}, ring, kWindow, 1}, rng);
+        attention_case({"window ring, chunk at 0", {iota(0, 50), {}, true, 0}, ring, kWindow, 1}, rng);
+        attention_case({"full cache, chunk after 900", {iota(900, 100), {}, true, 900}, 0, 0, 1}, rng);
         attention_case({"full cache, chunk after 600", {iota(600, 21), {}, true, 600}, 0, 0, 1}, rng);
         attention_case({"full cache, chunk at 0", {iota(0, 64), {}, true, 0}, 0, 0, 1}, rng);
         attention_case({"full cache, branches", branches, 0, 0, 1}, rng);
+        // Chunks far enough in for a far field: one group of 32 rows and part of one, three groups
+        // with a short last one, and branches after 1,600 positions.
+        attention_case({"full cache, chunk after 1100", {iota(1100, 37), {}, true, 1100}, 0, 0, 1, 0.0f, true}, rng);
+        attention_case({"full cache, chunk after 3000", {iota(3000, 70), {}, true, 3000}, 0, 0, 1, 0.0f, true}, rng);
+        attention_case({"full cache, chunk after 3000", {iota(3000, 70), {}, true, 3000}, 0, 0, 1, -30.0f, true}, rng);
+        attention_case({"full cache, chunk after 4000", {iota(4000, 130), {}, true, 4000}, 0, 0, 1, 0.0f, true}, rng);
+        {
+            RowsCase far_branches{{}, {}, true, 1600, 4, {}};
+            far_branches.positions = {1600, 1601, 1602, 1603, 1604, 1605, 1606, 1604, 1605};
+            far_branches.starts    = {0, 0, 0, 0, 4, 4, 4, 7, 7};
+            attention_case({"full cache, branches after 1600", far_branches, 0, 0, 1, 0.0f, true}, rng);
+        }
         attention_case({"window ring, branches", branches, ring, kWindow, 1}, rng);
 
         residual_case("decode rows", decode, Product::Plain, false, 0, rng);
@@ -1410,6 +1808,10 @@ int main() {
         route_case(64, true, rng);
         situ_case(rng);
         elementwise_case(rng);
+        for (const int tokens : {1, 8, 300}) {
+            bf16_experts_case(tokens, 2 * kWidth, kHidden, kTopK, 16, rng);
+            bf16_experts_case(tokens, kHidden, kWidth, 1, 16, rng);
+        }
 
         cpu_experts_case("NVFP4/NVFP4", QType::GGUF_NVFP4, QType::GGUF_NVFP4, true, 1, rng);
         cpu_experts_case("NVFP4/NVFP4", QType::GGUF_NVFP4, QType::GGUF_NVFP4, true, 5, rng);

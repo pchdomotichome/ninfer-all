@@ -4,6 +4,7 @@
 #include "artifact/reader.h"
 #include "core/qtype.h"
 #include "core/tensor_split.h"
+#include "core/weight_view.h"
 #include "models/expert_parallel.h"
 #include "models/qwen3_5/frontend/tokenizer.h"
 #include "models/qwen3_5/load/bindings.h"
@@ -69,16 +70,22 @@ std::vector<ExpertBlob> expert_blobs(const artifact::Reader& reader,
     }
     const auto& part = parts.front();
     const auto& geometry = reader.geometry(part.object);
-    if (!is_gguf(geometry.format) || geometry.shape.size() != 2 || geometry.shape[1] != k ||
-        part.begin % k || part.end - part.begin != experts * rows * k) {
-        throw artifact::ArtifactError(reference.name + ": experts must be stored GGUF block rows");
+    const bool bf16 = geometry.format == QType::BF16;
+    if ((!is_gguf(geometry.format) && !bf16) || geometry.shape.size() != 2 ||
+        geometry.shape[1] != k || part.begin % k || part.end - part.begin != experts * rows * k) {
+        throw artifact::ArtifactError(reference.name +
+                                      ": experts must be stored GGUF block rows or BF16 rows");
     }
     format = geometry.format;
-    const auto block = gguf_block_shape(format);
-    if (k % block.elements) {
-        throw artifact::ArtifactError(reference.name + ": partial stored quantization block");
+    if (bf16) {
+        row_bytes = k * 2;
+    } else {
+        const auto block = gguf_block_shape(format);
+        if (k % block.elements) {
+            throw artifact::ArtifactError(reference.name + ": partial stored quantization block");
+        }
+        row_bytes = k / block.elements * block.bytes;
     }
-    row_bytes = k / block.elements * block.bytes;
     reader.validate_object(part.object);
     const auto start = part.begin / k * row_bytes;
     for (std::uint64_t e = 0; e < experts; ++e) {
@@ -86,7 +93,9 @@ std::vector<ExpertBlob> expert_blobs(const artifact::Reader& reader,
         blob.bytes = rows * row_bytes;
         blob.zero_tail = kRowTail;
         const auto offset = start + e * blob.bytes;
-        if (reference.residency == artifact::Residency::Pinned) {
+        // A host expert the pinned block could not hold is read from the files, as on disk.
+        if (reference.residency == artifact::Residency::PinnedOrFiles &&
+            backing.pinned(part.object)) {
             const auto* parent = backing.pinned_parent(part.object).data;
             blob.pinned = parent + offset;
             blob.pinned_region = reinterpret_cast<std::uintptr_t>(parent);
@@ -168,17 +177,21 @@ bool has_dspark(const artifact::Reader& reader) {
     return is_inkling2(reader) && component_is(reader, "dspark", "Inkling2DSpark");
 }
 
+bool has_dflash2(const artifact::Reader& reader) {
+    return is_inkling2(reader) && component_is(reader, "dflash2", "Inkling2DFlash2");
+}
+
 std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOptions& options,
                                   DeviceContext& device, const StartupObserver* observer) {
     if (!is_inkling2(reader)) {
         throw artifact::ArtifactError("the artifact's text component is not Inkling2ForCausalLM");
     }
     TextConfig config = parse_text_config(reader.directory().component("text").config);
+    if (int(options.dspark) + int(options.dflash2) + int(!options.dspine.empty()) > 1) {
+        throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark or DFlash2 "
+                                    "drafter or a DSpine drafter");
+    }
     if (!options.dspine.empty()) {
-        if (options.dspark) {
-            throw std::invalid_argument("Inkling 2 drafts with one drafter: its DSpark drafter or "
-                                        "a DSpine drafter");
-        }
         dspine::check_target(dspine::read_config(options.dspine), config.hidden_size,
                              config.vocab_size, config.visit_count(), "Inkling 2");
     }
@@ -190,6 +203,10 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     if (options.dspark && !has_dspark(reader)) {
         throw artifact::ArtifactError("the artifact carries no Inkling 2 DSpark drafter (convert "
                                       "with --components text,dspark)");
+    }
+    if (options.dflash2 && !has_dflash2(reader)) {
+        throw artifact::ArtifactError("the artifact carries no Inkling 2 DFlash2 drafter (convert "
+                                      "with --components text,dflash2)");
     }
     artifact::Binder binder(reader);
     FrontendResources resources = bind_resources(binder, config, vision);
@@ -274,7 +291,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         if (binder.contains(m + "down_scale")) { moe.down_scale = vector(m + "down_scale", {e}); }
         if (offload) {
             const auto residency = options.experts == ExpertResidency::Host
-                                       ? artifact::Residency::Pinned : artifact::Residency::Values;
+                                       ? artifact::Residency::PinnedOrFiles
+                                           : artifact::Residency::Values;
             expert_references.push_back({
                 binder.parameter(m + "gate_up", {e * 2 * w, h}, residency),
                 binder.parameter(m + "down", {e * h, w}, residency)});
@@ -380,17 +398,25 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         const std::uint64_t dkv = std::uint64_t(dc.num_key_value_heads) * dc.head_dim;
         const std::uint64_t rank = dc.markov_rank;
         const std::uint64_t width = dc.intermediate_size;
+        const std::uint64_t vocab = config.unpadded_vocab_size;
+        if (!binder.contains("dspark/markov_out")) {
+            throw artifact::ArtifactError(
+                "the artifact's DSpark drafter has the earlier form, converted from a drafter GGUF "
+                "whose Markov output is not folded with the head; convert it again from Unsloth's "
+                "current dspark-Inkling-2-Mini-Q8_0.gguf or download the current artifact "
+                "(--spec none runs without the drafter)");
+        }
         DSparkWeights& dw   = dspark.emplace();
-        dw.fuse            = vector("dspark/fuse", {dc.num_hidden_layers + 1u,
-                                                    std::uint64_t(dc.target_visits.size())});
+        dw.mix             = vector("dspark/mix", {dc.num_hidden_layers + 1u,
+                                                   std::uint64_t(dc.target_visits.size())});
         dw.context_norm    = vector("dspark/context_norm", {h});
         dw.final_norm      = vector("dspark/final_norm", {h});
         dw.mask_embedding  = vector("dspark/mask_embedding", {h});
-        dw.markov_embed    = b.direct("dspark/markov_embed", {config.vocab_size, rank}, QType::BF16);
+        dw.markov_embed    = b.direct("dspark/markov_embed", {vocab, rank}, QType::BF16);
         dw.joint           = vector("dspark/joint", {3 * rank, 2 * rank + 2 * h});
         dw.joint_bias      = vector("dspark/joint_bias", {3 * rank});
-        dw.hidden_out      = vector("dspark/hidden_out", {h, rank});
-        dw.hidden_out_bias = vector("dspark/hidden_out_bias", {h});
+        dw.markov_out      = b.direct("dspark/markov_out", {vocab, rank}, QType::BF16);
+        dw.markov_out_bias = vector("dspark/markov_out_bias", {vocab});
         for (std::uint32_t i = 0; i < dc.num_hidden_layers; ++i) {
             const std::string p = "dspark/layers/" + std::to_string(i) + "/";
             const std::string a = p + "attention/";
@@ -414,6 +440,64 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
             dw.layers.push_back(layer);
         }
     }
+    // The DFlash2 drafter on rank 0: its projections in the formats the converter chose, its
+    // norms, convolution bases and the selector's codebooks BF16.
+    std::optional<dflash2::Config> dflash2_config;
+    struct DFlash2LayerIds {
+        WeightId input_norm, post_attention_norm, query_norm, key_norm, attention_base, mlp_base;
+        WeightId query, key, value, output, gate, up, down, attention_projection, mlp_projection;
+    };
+    struct DFlash2Ids {
+        WeightId context_norm, final_norm, feature_projection, selector_projection, predecessor,
+            successor;
+        std::vector<DFlash2LayerIds> layers;
+    };
+    std::optional<DFlash2Ids> dflash2_ids;
+    if (options.dflash2) {
+        const dflash2::Config& fc = dflash2_config.emplace(
+            parse_dflash2_config(reader.directory().component("dflash2").config, config));
+        const std::uint64_t dq = fc.query_width(), dkv = fc.key_width();
+        const std::uint64_t inner = fc.intermediate_size, rank = fc.selector_rank;
+        const std::uint64_t coefficients = 4 * std::uint64_t(fc.conv_groups());
+        const auto bf16 = [&](const std::string& name, artifact::Shape shape) {
+            return b.direct(name, std::move(shape), QType::BF16);
+        };
+        DFlash2Ids& ids = dflash2_ids.emplace();
+        const std::string n = "dflash2/";
+        ids.context_norm = bf16(n + "context_norm", {h});
+        ids.final_norm   = bf16(n + "final_norm", {h});
+        ids.feature_projection =
+            b.parameter(n + "feature_projection", {h, std::uint64_t(fc.taps()) * h},
+                        {n + "target_features"});
+        ids.selector_projection = b.parameter(n + "candidate_selector/hidden_projection",
+                                              {rank, h}, {n + "final_hidden"});
+        ids.predecessor =
+            bf16(n + "candidate_selector/predecessor_codebook", {fc.vocab_size, rank});
+        ids.successor = bf16(n + "candidate_selector/successor_codebook", {fc.vocab_size, rank});
+        for (std::uint32_t i = 0; i < fc.num_hidden_layers; ++i) {
+            const std::string p = n + "layers/" + std::to_string(i) + "/";
+            const std::string a = p + "attention/";
+            DFlash2LayerIds layer;
+            layer.input_norm          = bf16(p + "input_norm", {h});
+            layer.post_attention_norm = bf16(p + "post_attention_norm", {h});
+            layer.query_norm          = bf16(a + "query_norm", {fc.head_dim});
+            layer.key_norm            = bf16(a + "key_norm", {fc.head_dim});
+            layer.attention_base      = bf16(p + "attention_conv/base_kernel", {2, 2, h});
+            layer.mlp_base            = bf16(p + "mlp_conv/base_kernel", {2, 2, h});
+            layer.query  = b.parameter(a + "query", {dq, h}, {p + "attention_input"});
+            layer.key    = b.parameter(a + "key", {dkv, h}, {p + "attention_input"});
+            layer.value  = b.parameter(a + "value", {dkv, h}, {p + "attention_input"});
+            layer.output = b.parameter(a + "output", {h, dq}, {a + "output_input"});
+            layer.gate   = b.parameter(p + "mlp/gate", {inner, h}, {p + "mlp_input"});
+            layer.up     = b.parameter(p + "mlp/up", {inner, h}, {p + "mlp_input"});
+            layer.down   = b.parameter(p + "mlp/down", {h, inner}, {p + "mlp_product"});
+            layer.attention_projection = b.parameter(
+                p + "attention_conv/kernel_projection", {coefficients, h}, {p + "attention_norm"});
+            layer.mlp_projection = b.parameter(p + "mlp_conv/kernel_projection",
+                                               {coefficients, h}, {p + "mlp_norm"});
+            ids.layers.push_back(layer);
+        }
+    }
     InstanceInfo info;
     info.name            = reader.directory().metadata.value("name", std::string("Inkling-2-Mini"));
     info.metadata_json   = reader.directory().metadata.dump();
@@ -421,7 +505,8 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     info.artifact_id     = reader.artifact_id();
     auto pending         = std::move(b.weights);
     auto materialization = std::move(binder).finish();
-    auto backing = artifact::materialize(reader, std::move(materialization), device, observer);
+    auto backing = artifact::materialize(reader, std::move(materialization), device, observer,
+                                         nullptr, {.files_after_bytes = options.expert_host_bytes});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
     std::vector<ExpertBanks> expert_banks;
     for (const auto& reference : expert_references) {
@@ -448,7 +533,50 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->vision_placement_ = options.vision;
     model->dspark_config_    = std::move(dspark_config);
     model->dspark_           = std::move(dspark);
-    if (options.experts == ExpertResidency::Disk) {
+    if (dflash2_ids) {
+        const auto tensor = [&](WeightId id, std::initializer_list<std::int32_t> extents) {
+            const Tensor t = weight_tensor(model->weight(id).view, extents);
+            if (t.dtype != DType::BF16) {
+                throw artifact::ArtifactError(model->weight(id).name + ": must be BF16");
+            }
+            return t;
+        };
+        const auto linear = [&](WeightId id) {
+            return ops::prepare_linear_weight(model->input(id));
+        };
+        const dflash2::Config& fc = *dflash2_config;
+        const auto hh = std::int32_t(h), d = std::int32_t(fc.head_dim);
+        const auto rank = std::int32_t(fc.selector_rank), rows = std::int32_t(fc.vocab_size);
+        dflash2::Operands p;
+        p.context_norm         = tensor(dflash2_ids->context_norm, {hh});
+        p.final_norm           = tensor(dflash2_ids->final_norm, {hh});
+        p.feature_projection   = linear(dflash2_ids->feature_projection);
+        p.selector_projection  = linear(dflash2_ids->selector_projection);
+        p.predecessor_codebook = tensor(dflash2_ids->predecessor, {rank, rows});
+        p.successor_codebook   = tensor(dflash2_ids->successor, {rank, rows});
+        for (const auto& lw : dflash2_ids->layers) {
+            dflash2::LayerOperands l;
+            l.input_norm           = tensor(lw.input_norm, {hh});
+            l.post_attention_norm  = tensor(lw.post_attention_norm, {hh});
+            l.query_norm           = tensor(lw.query_norm, {d});
+            l.key_norm             = tensor(lw.key_norm, {d});
+            l.attention_base       = tensor(lw.attention_base, {hh, 2, 2});
+            l.mlp_base             = tensor(lw.mlp_base, {hh, 2, 2});
+            l.query                = linear(lw.query);
+            l.key                  = linear(lw.key);
+            l.value                = linear(lw.value);
+            l.output               = linear(lw.output);
+            l.gate                 = linear(lw.gate);
+            l.up                   = linear(lw.up);
+            l.down                 = linear(lw.down);
+            l.attention_projection = linear(lw.attention_projection);
+            l.mlp_projection       = linear(lw.mlp_projection);
+            p.layers.push_back(std::move(l));
+        }
+        model->dflash2_config_ = std::move(dflash2_config);
+        model->dflash2_        = std::move(p);
+    }
+    if (options.experts == ExpertResidency::Disk || model->expert_file_bytes() > 0) {
         for (const auto& file : reader.directory().files) {
             model->expert_files_.push_back(file.path ? options.artifact.parent_path() / *file.path
                                                      : options.artifact);

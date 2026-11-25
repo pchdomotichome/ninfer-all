@@ -57,6 +57,7 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <random>
 #include <set>
 #include <sstream>
@@ -884,6 +885,138 @@ void test_image_prompt() {
     expect(refused, "a video is refused");
 }
 
+void test_thinking_control_and_loop() {
+    const auto frontend = inkling_frontend();
+    const auto prompt   = frontend.prepare(user_prompt("Hi"));
+    // Thinking budget triggers early-close control (<guidance><|end_message|>) and suppresses
+    // re-opening <|content_thinking|> until a non-thinking block opens.
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
+            ninfer::ThinkingControlOptions{.budget = 4});
+        const auto open = joined({{kModelId, kThinkingId}, bytes("abcd")});
+        const auto decision =
+            session.preview_model(open, 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        expect(!decision.finished() &&
+                   decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+               "Inkling thinking budget requests ApplyTargetControl");
+        const auto pending = session.pending_control_tokens();
+        expect(!pending.empty() && pending.back() == kEndId,
+               "Inkling thinking control span ends with <|end_message|>");
+        if (!pending.empty()) {
+            const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
+            (void)session.preview_control(control, 250);
+            (void)session.commit_preview();
+            const auto stats = session.thinking_stats();
+            expect(session.reasoning_closed() && stats.applied &&
+                       stats.model_thinking_tokens == 4 && stats.injected_tokens == control.size() &&
+                       session.banned_token() == std::optional<ninfer::TokenId>(kThinkingId),
+                   "Inkling control excludes injected tokens from model_thinking_tokens and bans "
+                   "<|content_thinking|>");
+            const auto header = std::vector<ninfer::TokenId>{kModelId};
+            (void)session.preview_model(header, 200, ninfer::FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            expect(session.banned_token() == std::optional<ninfer::TokenId>(kThinkingId),
+                   "Inkling keeps <|content_thinking|> banned inside next header");
+            const auto answer = joined({{kTextId}, bytes("OK"), {kEndId, kEosId}});
+            (void)session.preview_model(answer, 199, ninfer::FinishReason::OutputLimit);
+            const auto out = session.commit_preview();
+            expect(session.banned_token() == std::optional<ninfer::TokenId>(kThinkingId) &&
+                       !out.empty(),
+                   "Inkling keeps <|content_thinking|> banned across post-conclusion blocks");
+        }
+    }
+    // Speculative round starting in a header crossing <|content_thinking|>, excess reasoning, and
+    // <|end_message|> must still stop at the exact budget token and request ApplyTargetControl.
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
+            ninfer::ThinkingControlOptions{.budget = 2});
+        const auto header = std::vector<ninfer::TokenId>{kModelId};
+        (void)session.preview_model(header, 256, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        const auto spec_span = joined({{kThinkingId}, bytes("abcd"), {kEndId}});
+        const auto decision =
+            session.preview_model(spec_span, 255, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        expect(decision.accepted_tokens == 3 && !decision.finished() &&
+                   decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl &&
+                   session.thinking_stats().model_thinking_tokens == 2,
+               "Inkling enforces budget per token inside speculative spans crossing <|content_thinking|>");
+    }
+    // Answer now: a request after the header, before the thinking block, is accepted and closes the
+    // block at the end of the first round inside it; a text block marks the reply answering.
+    {
+        auto signal  = std::make_shared<ninfer::AnswerNowSignal>();
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
+            ninfer::ThinkingControlOptions{.answer_now = signal});
+        (void)session.preview_model(std::vector<ninfer::TokenId>{kModelId}, 256,
+                                    ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        expect(signal->request(), "Inkling refused answer now before its thinking block");
+        const auto thinking = joined({{kThinkingId}, bytes("ab")});
+        const auto decision =
+            session.preview_model(thinking, 255, ninfer::FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        expect(decision.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl,
+               "Inkling answer now did not close the open thinking block");
+        const auto pending = session.pending_control_tokens();
+        const std::vector<ninfer::TokenId> control(pending.begin(), pending.end());
+        expect(!control.empty() && control.back() == kEndId,
+               "Inkling answer now control span does not end the block");
+        if (!control.empty()) {
+            (void)session.preview_control(control, 252);
+            (void)session.commit_preview();
+            const auto stats = session.thinking_stats();
+            expect(stats.applied && stats.answer_now && stats.answer_now_thinking_tokens == 2 &&
+                       session.banned_token() == std::optional<ninfer::TokenId>(kThinkingId),
+                   "Inkling answer now accounting or opener ban is incorrect");
+        }
+        auto later  = std::make_shared<ninfer::AnswerNowSignal>();
+        auto answer = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
+            ninfer::ThinkingControlOptions{.answer_now = later});
+        (void)answer.preview_model(joined({{kModelId, kTextId}, bytes("OK")}), 256,
+                                   ninfer::FinishReason::OutputLimit);
+        (void)answer.commit_preview();
+        expect(!later->request(), "Inkling accepted answer now inside its text block");
+    }
+    // Reasoning loop guard retains history across natural <|end_message|> closes so alternating
+    // short thinking/text blocks cannot evade detection.
+    {
+        auto session = frontend.make_output_session(
+            prompt, {}, ninfer::OutputOptions{.tool_name_max_length = 64},
+            ninfer::ThinkingControlOptions{.loop = ninfer::ReasoningLoopAction::Conclude});
+        const std::string pass =
+            "Wait, let me double-check the edge case where the input list is empty. If the list is "
+            "empty, the function returns zero, which matches the expected output. ";
+        bool triggered = false;
+        std::uint32_t budget = 100000;
+        for (int block = 0; block < 32 && !triggered; ++block) {
+            std::string body;
+            for (int r = 0; r < 3; ++r) { body += pass; }
+            const auto chunk = joined({{kModelId, kThinkingId}, bytes(body), {kEndId, kModelId, kTextId},
+                                       bytes("ok"), {kEndId}});
+            for (std::size_t at = 0; at < chunk.size() && !triggered; at += 128) {
+                const std::size_t n = std::min<std::size_t>(128, chunk.size() - at);
+                const auto d = session.preview_model(
+                    std::span<const ninfer::TokenId>(chunk.data() + at, n), budget,
+                    ninfer::FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                budget -= d.accepted_tokens;
+                if (d.continuation == ninfer::runtime::ContinuationAction::ApplyTargetControl ||
+                    d.finished()) {
+                    triggered = true;
+                }
+            }
+        }
+        expect(triggered && session.thinking_stats().loop_detected,
+               "Inkling loop guard catches repeated passages across reopened thinking blocks");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -896,6 +1029,7 @@ int main() {
         test_tool_calls();
         test_image_processing();
         test_image_prompt();
+        test_thinking_control_and_loop();
     } catch (const std::exception& error) {
         std::cerr << "FAIL " << error.what() << '\n';
         return 1;

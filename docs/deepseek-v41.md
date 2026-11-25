@@ -102,8 +102,8 @@ templates, output parsing and the serving protocols in a DeepSeek dialect.
 Not built for this family: the `--kv-dtype` formats (the caches hold the release's FP8/FP4 codes), MTP, DFlash
 and n-gram copy drafts, DSpark drafts while several requests decode, rotation scaling
 (`--rope-yarn`, `--rope-scaling-factor`: the compressed blocks carry the release's own YaRN), video
-and the CPU vision tower, pipeline stages, and of the context cache the shared paged KV pool, the
-disk tier and session slots. Several GPUs divide the routed experts instead (`--devices 0,1
+and the CPU vision tower, pipeline stages, and of the context cache the shared paged KV pool.
+Several GPUs divide the routed experts instead (`--devices 0,1
 --tensor-parallel` with host or disk experts: each device its own banks, cache and copies, no CPU
 share, prompts in [spans](#prompt-spans) as on one device; without `--tensor-split` the first
 device, which also holds the model, serves fewer experts, so that every device's misses take the
@@ -711,7 +711,9 @@ keeps instead of prefilling those tokens again:
 
 - **On its sequence.** A sequence keeps its state when its request ends, and a checkpoint of its
   window rings and compressor tails where the prompt's last user turn closes; the next turn of a
-  conversation resumes from either.
+  conversation resumes from either. The state where the prompt's last message ends also goes to an
+  image each turn (an image takes about 1 KB a position), for a repeat of the prompt and a next turn
+  whose template renders what follows that message differently.
 - **From host memory.** Before another request takes a sequence, what it held goes to an image in
   pinned host memory: the window rings, the compressor tails and the compressed caches up to its
   length. A prompt on any sequence resumes from the longest image it starts with. `--host-kv-mib`
@@ -723,6 +725,10 @@ keeps instead of prefilling those tokens again:
   Flash-Next keeps the state inside its span instead; here a span keeps one state, the one its
   prefill tail and drafter taps are planned for (`state_at`), and a second one is not
   implemented.
+- **Documents, files and slots.** A long last message also keeps a state at a span's end inside
+  it, where a later prompt with the same document and another question resumes; a prompt shorter
+  than a span keeps none. Images go to a disk tier, a prefix cache file and session slot files
+  ([Serving](serving.md#context-cache-of-the-other-families)).
 
 A window state cannot be cut back, so a prompt resumes only where a state was kept, not at an
 arbitrary common prefix.

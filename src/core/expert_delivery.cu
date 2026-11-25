@@ -376,7 +376,11 @@ struct ExpertDelivery::Impl {
     Storage products, cpu_flag;
     std::vector<std::byte> cpu_bytes;
     cudaEvent_t copies_begun = nullptr, copies_done = nullptr; // a call's copies, timed
+    // The CPU workers spin (spinning) until cpu_until, 500 ms after the last call whose misses
+    // they computed; a call with none (every expert cached, a wide call, no CPU share) keeps
+    // them asleep, and a call that has some wakes them.
     bool spinning = false;
+    std::chrono::steady_clock::time_point cpu_until{};
     std::optional<CudaHostHandshake> handshake;
     cudaStream_t copies = nullptr;
     cudaEvent_t copied[2]{};
@@ -409,6 +413,8 @@ struct ExpertDelivery::Impl {
     // experts are replaced only while a request is served, never one it routes.
     std::int64_t previous_layer = -1;
     bool previous_wide          = false;
+    // A prompt's routes joined the tier (top_k): the next narrow call settles the cache.
+    bool settle_pending         = false;
     std::size_t call_layer      = 0;
     int call_bank               = 0;
     bool call_wide              = false;
@@ -1341,7 +1347,12 @@ struct ExpertDelivery::Impl {
     // routes); candidates hold their slots pending until post work has copied them in.
     void round(ExpertDeliveryStats& delta) {
         set_free();
-        for (const auto& swap : tier->end_pass()) {
+        apply_swaps(tier->end_pass(), delta);
+    }
+
+    // The swaps of a round or a settle: each candidate's copy is queued for issue_rounds.
+    void apply_swaps(const std::vector<ExpertTier::Swap>& swaps, ExpertDeliveryStats& delta) {
+        for (const auto& swap : swaps) {
             auto& layer = layers[swap.layer];
             if (layer.slot_of[std::size_t(swap.in)] >= 0) { continue; }
             std::int32_t s = -1;
@@ -1706,6 +1717,7 @@ struct ExpertDelivery::Impl {
         std::vector<std::int32_t> lent_taken;
         const auto cpu = !wide && layer.cpu && (request.flags & kCpuCall) ? cpu_share(li, needed, held)
                                                                           : std::vector<std::int32_t>{};
+        if (!cpu.empty()) { cpu_until = started + std::chrono::milliseconds(500); }
         std::vector<std::int32_t> to_bank;
         for (int e = 0; e < experts; ++e) {
             if (!(needed[e] & kMiss)) { continue; }
@@ -1758,6 +1770,12 @@ struct ExpertDelivery::Impl {
         // after it, carry the round's evictions before any later layer runs.
         const auto learn = [&] {
             if (wide) { return; }
+            if (settle_pending) {
+                // The first narrow call after a prompt: every swap its routes call for.
+                settle_pending = false;
+                set_free();
+                apply_swaps(tier->settle(), delta);
+            }
             if (new_pass) { round(delta); }
             last_narrow = std::int64_t(li);
             std::lock_guard lock(mutex);
@@ -1808,10 +1826,11 @@ struct ExpertDelivery::Impl {
         add(delta);
     }
 
-    // After the call's experts are ready: a wide call promotes its most routed bank experts into
-    // free cache slots by device copies, up to the layer's share of the cache, so a first prompt
-    // fills the cache across every layer and evicts nothing. It also starts the bank of the layer
-    // that followed it last time.
+    // After the call's experts are ready: a wide call joins its routes to the tier's counts (with
+    // top_k; the next narrow call settles the cache by them), promotes its most routed bank experts
+    // into free cache slots by device copies, up to the layer's share of the cache, so a first
+    // prompt fills the cache across every layer and evicts nothing, and starts the bank of the
+    // layer that followed it last time.
     void post() {
         const auto started = std::chrono::steady_clock::now();
         ExpertDeliveryStats delta;
@@ -1825,6 +1844,12 @@ struct ExpertDelivery::Impl {
         }
         const std::size_t li = call_layer;
         auto& layer = layers[li];
+        if (options.top_k != 0 && pool_of(li).count != 0) {
+            std::lock_guard lock(mutex);
+            tier->prompt(li, std::span(call_count.data(), layer.source.experts.size()),
+                         float(options.top_k));
+            settle_pending = true;
+        }
         if (pool_of(li).count != 0 && call_bank >= 0) {
             const auto& bank = bank_state[std::size_t(call_bank)];
             std::vector<std::int32_t> candidates;
@@ -1904,19 +1929,17 @@ struct ExpertDelivery::Impl {
         auto active_until = std::chrono::steady_clock::now();
         while (!stopping.load(std::memory_order_acquire)) {
             const auto request = handshake->pending(served);
+            const auto now     = std::chrono::steady_clock::now();
+            if (spinning && now >= cpu_until) {
+                pool->spin(false);
+                spinning = false;
+            }
             if (!request) {
-                if (std::chrono::steady_clock::now() < active_until) { std::this_thread::yield(); }
-                else {
-                    // Idle: the CPU workers sleep until the next request.
-                    if (spinning) {
-                        pool->spin(false);
-                        spinning = false;
-                    }
-                    std::this_thread::sleep_for(std::chrono::microseconds(20));
-                }
+                if (now < active_until) { std::this_thread::yield(); }
+                else { std::this_thread::sleep_for(std::chrono::microseconds(20)); }
                 continue;
             }
-            if (pool && !spinning) {
+            if (pool && !spinning && now < cpu_until) {
                 pool->spin(true);
                 spinning = true;
             }
@@ -2287,6 +2310,11 @@ void ExpertDelivery::prime(const std::vector<std::vector<std::uint64_t>>* profil
     p.upload_tables();
     CUDA_CHECK(ninfer::wait_for_stream(p.copies));
     p.set_free();
+    if (p.options.top_k != 0) {
+        for (std::size_t li = 0; li < p.layers.size(); ++li) {
+            p.tier->seed(li, counts[li], float(p.options.top_k));
+        }
+    }
     p.counters = p.counters + delta;
 }
 

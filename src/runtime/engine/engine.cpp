@@ -1,4 +1,5 @@
 #include "ninfer/engine.h"
+#include "text/bad_words.h"
 #include "text/structured_output.h"
 
 #include "artifact/reader.h"
@@ -20,12 +21,14 @@
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
 #include "runtime/engine/slot_spill_guard.h"
+#include "core/snapshot_checksum.h"
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <fstream>
@@ -51,12 +54,26 @@ bool own_family_artifact(const std::filesystem::path& path) {
            runtime::is_qwen4_exp_artifact(path);
 }
 
-// Those families keep context caches of their own, which the checkpoint catalog's options
-// configure; the hybrid prefix cache, the server's default, belongs to the Qwen3.5 Program.
+// Those families keep context caches of their own (context_image_store.h), which the checkpoint
+// catalog's options configure, with a disk tier (--disk-kv-path) and a prefix cache file
+// (--prefix-cache-file) of their own; the hybrid prefix cache, the server's default, belongs to the
+// Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
-    if (own_family_artifact(options.artifact_path)) {
-        options.context_cache.mode = ContextCacheMode::Legacy;
+    if (!own_family_artifact(options.artifact_path)) { return options; }
+    const char* option = nullptr;
+    if (!options.grafts.empty()) {
+        option = "--graft";
+    } else if (options.slot_auto_save.enabled) {
+        option = "--auto-save-evicted";
+    } else if (options.suspend.enabled) {
+        option = "--model-suspend";
     }
+    if (option != nullptr) {
+        throw std::invalid_argument(std::string(option) +
+                                    " applies to Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM "
+                                    "artifacts");
+    }
+    options.context_cache.mode = ContextCacheMode::Legacy;
     return options;
 }
 
@@ -82,13 +99,17 @@ EngineOptions with_family_steering(EngineOptions options) {
     return options;
 }
 
-// A drive mirror and the direct path change how disk experts are read.
+// A drive mirror and the direct path change how disk experts are read; a host budget, how many
+// host experts are pinned.
 EngineOptions with_expert_disk_reads(EngineOptions options) {
     const auto& hybrid = options.hybrid_experts;
     if ((!hybrid.mirror.empty() || hybrid.direct == ExpertDirect::On) &&
         options.expert_residency != ExpertResidency::Disk) {
         throw std::invalid_argument(
             "--expert-mirror and --expert-direct on require --expert-residency disk");
+    }
+    if (hybrid.host_bytes && options.expert_residency != ExpertResidency::Host) {
+        throw std::invalid_argument("--expert-host-mib requires --expert-residency host");
     }
     return options;
 }
@@ -104,6 +125,25 @@ EngineOptions with_family_attention(EngineOptions options) {
         throw std::invalid_argument(
             "--kv-dtype fp16 applies to Qwen4ExpForCausalLM, Gemma 4, Flint and Inkling 2 "
             "artifacts");
+    }
+    // Inkling 2's release trained with an MXFP8 KV cache, so without --kv-dtype the family stores
+    // MXFP8; no other family implements it. Flint and DeepSeek-V4.1 keep one cache of their own,
+    // which a caller's quantized default (ninfer-perplexity's int8) must not refuse.
+    const bool inkling2 = runtime::is_inkling2_artifact(options.artifact_path);
+    if (inkling2 && options.kv_cache_automatic) {
+        options.kv_cache = KvCacheStorage::Mxfp8;
+    }
+    if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
+                                       runtime::is_deepseek_v41_artifact(options.artifact_path))) {
+        options.kv_cache = KvCacheStorage::BFloat16;
+    }
+    if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2) {
+        throw std::invalid_argument("--kv-dtype mxfp8 applies to Inkling2ForCausalLM artifacts");
+    }
+    // Only Inkling 2 runs layers more than once a token.
+    if (options.loop_kv != LoopKvCache::PerPass && !inkling2) {
+        throw std::invalid_argument("--loop-kv applies to Inkling2ForCausalLM artifacts, the one "
+                                    "family with a looped core");
     }
     if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
         own_family_artifact(options.artifact_path)) {
@@ -302,6 +342,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     resolved.execution.thinking                = options.execution.thinking;
     resolved.execution.structured_output       = std::move(options.execution.structured_output);
+    resolved.execution.bad_words = text::normalize_bad_words(options.execution.bad_words);
     resolved.execution.logprobs                = options.execution.logprobs;
     resolved.execution.readout_tokens          = std::move(options.execution.readout_tokens);
     resolved.execution.speculative_drafting    = options.execution.speculative_drafting;
@@ -514,6 +555,11 @@ public:
             load.cuda_sync_mode = device.sync_mode();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = gemma->frontend.sampling_defaults();
+            // options() reports whether decode runs in CUDA Graphs, here and for the families
+            // below as for the Qwen3.5 path: an executor turns them off where a replayed graph
+            // could wait on expert copies queued behind it (host or disk experts on Windows and
+            // WSL2).
+            options.use_cuda_graph = gemma->executor->options().cuda_graphs;
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Gemma4Core>(*gemma, device, options);
@@ -527,6 +573,7 @@ public:
             load.cuda_sync_mode = device.sync_mode();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = flint->frontend.sampling_defaults();
+            options.use_cuda_graph = flint->executor->options().cuda_graphs;
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<FlintCore>(*flint, device, options);
@@ -540,6 +587,7 @@ public:
             load.cuda_sync_mode = device.sync_mode();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = inkling->frontend.sampling_defaults();
+            options.use_cuda_graph = inkling->executor->options().cuda_graphs;
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Inkling2Core>(*inkling, device, options);
@@ -553,6 +601,7 @@ public:
             load.cuda_sync_mode = device.sync_mode();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = deepseek->frontend.sampling_defaults();
+            options.use_cuda_graph = deepseek->executor->options().cuda_graphs;
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<DeepSeekV41Core>(*deepseek, device, options);
@@ -566,6 +615,7 @@ public:
             load.cuda_sync_mode = device.sync_mode();
             model_metadata      = std::move(constructed.model_metadata);
             sampling_defaults   = flash->frontend.sampling_defaults();
+            options.use_cuda_graph = flash->executor->options().cuda_graphs;
             StartupPhaseScope finalize_phase(options.startup_observer,
                                              StartupPhase::EngineFinalize);
             core = std::make_unique<Qwen4ExpCore>(*flash, device, options);
@@ -715,7 +765,29 @@ public:
         for (PendingWrite& item : matching) { write_spill(item); }
     }
 
-    // Session slots are private catalog cells, which only the Legacy context cache has.
+    // Calls `f` with the Engine core of a family that has one of its own (session_slots.h) and
+    // returns true; false for the Qwen3.5-core and scoring cores.
+    template <class F>
+    bool with_own_core(F&& f) const {
+        return std::visit(
+            [&](const auto& state) {
+                using CoreState = std::remove_cvref_t<decltype(state)>;
+                if constexpr (std::is_same_v<CoreState, std::unique_ptr<Qwen4ExpCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Gemma4Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<FlintCore>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<DeepSeekV41Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
+                    if (state == nullptr) { throw std::logic_error("Engine core is unavailable"); }
+                    f(*state);
+                    return true;
+                } else {
+                    return false;
+                }
+            },
+            core);
+    }
+
+    // The Qwen3.5-core session slots are private catalog cells of the Legacy context cache.
     [[nodiscard]] GenerationCore& generation_core() {
         auto* generation = std::get_if<std::unique_ptr<GenerationCore>>(&core);
         if (generation == nullptr || *generation == nullptr) {
@@ -1326,13 +1398,28 @@ SlotSaveResult Engine::save_slot(std::uint32_t slot, const std::string& path,
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     const auto started = std::chrono::steady_clock::now();
     std::scoped_lock io(impl_->slot_io_mutex);
+    SlotSaveResult result;
+    if (impl_->with_own_core([&](auto& core) {
+            runtime::SessionSlotRecord record = core.save_slot(slot, expected_digest);
+            // The file ends with the records' checksum, which a restore checks first.
+            const std::uint64_t checksum = snapshot_checksum(record.bytes);
+            const auto* tail             = reinterpret_cast<const std::uint8_t*>(&checksum);
+            record.bytes.insert(record.bytes.end(), tail, tail + sizeof(checksum));
+            write_snapshot_file(path, record.bytes);
+            result.tokens         = record.tokens;
+            result.bytes          = record.bytes.size();
+            result.session_digest = std::move(record.session_digest);
+        })) {
+        result.seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        return result;
+    }
     auto snapshot = impl_->generation_core().save_slot(
         slot, slot_model_binding(impl_->options, impl_->load), expected_digest, path,
         [&] { impl_->spill_guard.claim(path); });
     write_snapshot_file(path, snapshot.bytes);
     impl_->spill_guard.note_authoritative(path, snapshot.tokens);
 
-    SlotSaveResult result;
     result.tokens         = snapshot.tokens;
     result.bytes          = snapshot.bytes.size();
     result.session_digest = std::move(snapshot.session_digest);
@@ -1356,15 +1443,31 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
     if (!file.good()) { throw std::invalid_argument("failed to read session snapshot file"); }
     file.close();
 
+    SlotRestoreResult result;
+    result.bytes = bytes.size();
+    if (impl_->with_own_core([&](auto& core) {
+            std::uint64_t checksum = 0;
+            const std::size_t body = bytes.size() - std::min(bytes.size(), sizeof(checksum));
+            if (body != 0) { std::memcpy(&checksum, bytes.data() + body, sizeof(checksum)); }
+            const std::span<const std::uint8_t> records(bytes.data(), body);
+            if (body == 0 || snapshot_checksum(records) != checksum) {
+                throw std::invalid_argument("session snapshot file is corrupt");
+            }
+            auto [tokens, digest] = core.restore_slot(slot, records);
+            result.tokens         = tokens;
+            result.session_digest = std::move(digest);
+        })) {
+        result.seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+        return result;
+    }
     auto [tokens, digest] = impl_->generation_core().restore_slot(
         slot, std::span<const std::uint8_t>(bytes.data(), bytes.size()),
         slot_model_binding(impl_->options, impl_->load), path,
         [&] { impl_->spill_guard.claim(path); });
     impl_->spill_guard.note_authoritative(path, tokens);
 
-    SlotRestoreResult result;
     result.tokens         = tokens;
-    result.bytes          = bytes.size();
     result.session_digest = std::move(digest);
     result.seconds =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -1374,6 +1477,11 @@ SlotRestoreResult Engine::restore_slot(std::uint32_t slot, const std::string& pa
 std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected_digest) {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     std::scoped_lock io(impl_->slot_io_mutex);
+    std::uint32_t erased = 0;
+    if (impl_->with_own_core(
+            [&](auto& core) { erased = core.erase_slot(slot, expected_digest); })) {
+        return erased;
+    }
     return impl_->generation_core().erase_slot(
         slot, expected_digest,
         [&](const std::string& bound_path) { impl_->spill_guard.claim(bound_path); });
@@ -1381,6 +1489,8 @@ std::uint32_t Engine::erase_slot(std::uint32_t slot, const std::string& expected
 
 std::vector<SlotState> Engine::slot_states() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
+    std::vector<SlotState> states;
+    if (impl_->with_own_core([&](auto& core) { states = core.slot_states(); })) { return states; }
     // A Hybrid context cache or a scoring Engine has no catalog cells to list.
     const auto* generation = impl_->legacy_generation_core();
     return generation != nullptr ? generation->slot_states() : std::vector<SlotState>{};
