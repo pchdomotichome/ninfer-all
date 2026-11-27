@@ -5,7 +5,6 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
-#include "core/mapped_host_copy.h"
 #include "core/pdl_scope.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -261,6 +260,9 @@ struct Executor::Impl {
     bool vision_media = false;
     cudaEvent_t media_begin = nullptr, media_end = nullptr;
     bool media_timed = false;
+    // The blocks run a prompt chunk (forward), not a decode or verification pass, whose routers
+    // take the route bias (ExecutorOptions::expert_route_bias).
+    bool prompt_pass = false;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     // Recorded after the staging copies: the next stage() rewrites the pinned buffer only once
     // the previous copies have read it (a prompt chunk that keeps no logits is not synchronized).
@@ -312,12 +314,6 @@ struct Executor::Impl {
         // Beside an automatic cache of host or disk experts, the full-attention caches grow with
         // their sequences and the cache is elastic (ExpertDeliveryOptions::elastic).
         const int device_id = device.rank(0).device;
-        // Where a device's copies queue behind one another whatever their streams
-        // (serialized_copy_queue: Windows, WSL2), a replayed graph's device-side wait for a missing host
-        // or disk expert can hold back the copies that end it, so those placements run eager. Experts on
-        // the device capture their graphs as everywhere else.
-        if (!model.expert_banks().empty() && serialized_copy_queue()) { options.cuda_graphs = false; }
-
         growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
                   vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
@@ -331,11 +327,12 @@ struct Executor::Impl {
         if (options.draft_tokens > 0 && !options.dspine && !model.assistant()) {
             throw std::invalid_argument("gemma4 executor: drafting needs the model's assistant");
         }
-        if (options.dspine && (model.dspine() == nullptr || model.assistant() ||
-                               options.draft_tokens == 0 ||
-                               options.draft_tokens + 1 > model.dspine()->config().block_size)) {
-            throw std::invalid_argument("gemma4 executor: DSpine drafting needs the model's DSpine "
-                                        "drafter alone and 1 to its block less one drafts a round");
+        if (options.dspine &&
+            ((model.dspine() == nullptr) == (model.dflash() == nullptr) || model.assistant() ||
+             options.draft_tokens == 0 || options.draft_tokens + 1 > spine_block())) {
+            throw std::invalid_argument("gemma4 executor: masked-block drafting needs the model's "
+                                        "DSpine or DFlash drafter alone and 1 to its block less "
+                                        "one drafts a round");
         }
         // A verification writes a round's drafts past the window before keeping only some: the
         // ring holds them without overwriting a key the window still needs.
@@ -411,8 +408,12 @@ struct Executor::Impl {
             // The prompt chunk's full-attention mask (plan_workspace()).
             needed += staging + chunk_bytes + std::size_t(options.prefill_chunk) * global_slots * 2;
             if (options.dspine) {
-                needed += dspine::Runtime::planned_bytes(*model.dspine(), DType::FP32,
-                                                         spine_options()) +
+                needed += (model.dflash() != nullptr
+                               ? dspine::Runtime::planned_bytes(model.dflash()->config,
+                                                                model.dflash()->operands,
+                                                                DType::FP32, spine_options())
+                               : dspine::Runtime::planned_bytes(*model.dspine(), DType::FP32,
+                                                                spine_options())) +
                           spine_embed_bytes();
             }
             std::size_t free_bytes = 0, total_bytes = 0;
@@ -1034,9 +1035,28 @@ struct Executor::Impl {
     // Its state: a lane per sequence and one per checkpoint; the taps of a prompt chunk's last
     // window of rows or of a decode or verification call's rows; and proposals for up to eight
     // sequences at once.
+    // The drafter's trained block.
+    [[nodiscard]] std::uint32_t spine_block() const {
+        if (model.dflash() != nullptr) { return model.dflash()->config.block_size; }
+        return model.dspine() != nullptr ? model.dspine()->config().block_size : 0;
+    }
+
+    // The widest ring the drafter reads: a DSpine drafter's ring capacity, or a DFlash drafter's
+    // full window (its sliding window without full-attention layers).
+    [[nodiscard]] std::uint32_t spine_window() const {
+        if (model.dflash() != nullptr) {
+            const dflash::Config& c = model.dflash()->config;
+            return c.has_full_attention()
+                       ? std::max(c.sliding_window,
+                                  dflash::full_window(c, options.max_context,
+                                                      options.draft_tokens + 1))
+                       : c.sliding_window;
+        }
+        return dspine::ring_capacity(model.dspine()->config(), options.max_context);
+    }
+
     [[nodiscard]] dspine::RuntimeOptions spine_options() const {
-        const dspine::Config& c    = model.dspine()->config();
-        const std::uint32_t window = dspine::ring_capacity(c, options.max_context);
+        const std::uint32_t window = spine_window();
         dspine::RuntimeOptions o;
         o.sequences       = options.sequences;
         o.kept_states     = options.checkpoints ? 1 : 0;
@@ -1090,8 +1110,14 @@ struct Executor::Impl {
             ops::detail::gguf_project(x, {&product, 1}, work, on);
         };
         spine_embed = DeviceBuffer(spine_embed_bytes());
-        spine = std::make_unique<dspine::Runtime>(*model.dspine(), std::move(target),
-                                                  spine_options());
+        if (model.dflash() != nullptr) {
+            spine = std::make_unique<dspine::Runtime>(model.dflash()->config,
+                                                      model.dflash()->operands, std::move(target),
+                                                      spine_options());
+        } else {
+            spine = std::make_unique<dspine::Runtime>(*model.dspine(), std::move(target),
+                                                      spine_options());
+        }
     }
 
     // Whether the drafter reads the last block's output (a chunk without logit rows would not
@@ -1624,6 +1650,11 @@ struct Executor::Impl {
         auto* weights  = static_cast<float*>(workspace->alloc_bytes(std::size_t(pairs) * 4).data);
         auto* logits   = static_cast<float*>(workspace->alloc_bytes(std::size_t(t) * e * 4).data);
         void* routing_space = workspace->alloc_bytes(gguf::moe_routing_bytes(e, pairs)).data;
+        const ExpertRouteBias held =
+            delivery && p.delivery_layer >= 0 && options.expert_route_bias > 0 &&
+                    (!prompt_pass || options.expert_route_bias_prompts)
+                ? delivery->route_bias(std::size_t(p.delivery_layer), options.expert_route_bias)
+                : ExpertRouteBias{};
         gguf::MoeRouting routing;
         if (t <= gguf::kMaxVectorColumns) {
             auto* base = static_cast<std::int32_t*>(routing_space);
@@ -1633,10 +1664,10 @@ struct Executor::Impl {
             routing.active_count = base + e + 1 + pairs + e;
             kernels::route_select(router_x, hidden, t, p.router, p.expert_scale, e, k, logits, ids,
                                   weights, base, base + e + 1, base + e + 1 + pairs,
-                                  base + e + 1 + pairs + e, stream);
+                                  base + e + 1 + pairs + e, stream, held);
         } else {
             kernels::route(router_x, hidden, t, p.router, p.expert_scale, e, k, logits, ids,
-                           weights, stream);
+                           weights, stream, held);
             if (!model.expert_parallel()) {
                 routing = gguf::moe_sort_routes(ids, pairs, e, routing_space, stream);
             }
@@ -1876,6 +1907,7 @@ struct Executor::Impl {
             throw std::invalid_argument("gemma4 forward: context capacity exceeded");
         }
         back(sequence, first + std::uint32_t(t), true);
+        prompt_pass = true;
         std::vector<std::int32_t> pos(t);
         for (int i = 0; i < t; ++i) { pos[i] = std::int32_t(first) + i; }
         // A branch pass: each row rotates at its branch's position, and takes the cache slot of
@@ -2236,6 +2268,7 @@ struct Executor::Impl {
     }
 
     void decode_body(int b, bool verifying = false) {
+        prompt_pass = false;
         workspace->reset();
         auto scope = workspace->scope();
         auto* h    = static_cast<float*>(workspace->alloc_bytes(std::size_t(b) * hidden * 4).data);

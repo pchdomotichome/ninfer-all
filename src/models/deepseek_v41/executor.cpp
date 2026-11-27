@@ -5,7 +5,6 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
-#include "core/mapped_host_copy.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/tensor_parallel.h"
@@ -18,6 +17,7 @@
 #include "models/divided_head.h"
 #include "models/dspine/runtime.h"
 #include "ninfer/ops/linear_policy.h"
+#include "ninfer/ops/sampling.h"
 #include "ninfer/ops/weight_input.h"
 #include "ops/linear/gguf/ggml_bridge.h"
 #include "ops/linear/gguf/gguf_linear.h"
@@ -438,6 +438,9 @@ struct Executor::Impl {
         DeviceBuffer taps, ids, values, scratch;
         std::unique_ptr<PinnedHostBuffer> host;
         std::unique_ptr<CudaCompletionEvent> copied;
+        // Sampled drafts (ExecutorOptions::sampled_drafts): the row's config, then its keys.
+        DeviceBuffer sampling;
+        std::unique_ptr<PinnedHostBuffer> host_sampling;
     };
     std::optional<Drafter> drafter;
     // A standalone DSpine drafter (ExecutorOptions::dspine): its ring, table and features, and the
@@ -446,6 +449,9 @@ struct Executor::Impl {
     std::unique_ptr<dspine::Runtime> spine;
     DeviceBuffer spine_stage;
     bool in_branches = false;
+    // The pass whose blocks run is a prompt chunk's (a decode or verification pass's routers take
+    // the route bias, ExecutorOptions::expert_route_bias).
+    bool prompt_pass = false;
 
     Impl(const Model& m, DeviceContext& d, ExecutorOptions o)
         : model(m), device(d), options(std::move(o)), config(m.config()),
@@ -473,12 +479,6 @@ struct Executor::Impl {
         stream              = device.stream;
         sms                 = device.multiprocessor_count();
         const int device_id = device.rank(0).device;
-        // Where a device's copies queue behind one another whatever their streams
-        // (serialized_copy_queue: Windows, WSL2), a replayed graph's device-side wait for a missing host
-        // or disk expert can hold back the copies that end it, so those placements run eager. Experts on
-        // the device capture their graphs as everywhere else.
-        if (!model.expert_banks().empty() && serialized_copy_queue()) { options.cuda_graphs = false; }
-
         growing = !model.expert_banks().empty() && !options.expert_cache_bytes &&
                   vmm::granularity(device_id) != 0;
         hidden      = int(config.hidden_size);
@@ -1098,6 +1098,11 @@ struct Executor::Impl {
         d.scratch = DeviceBuffer(kernels::markov_scratch_bytes());
         d.host    = std::make_unique<PinnedHostBuffer>(std::size_t(2 * d.block) * 4);
         d.copied  = std::make_unique<CudaCompletionEvent>(device);
+        if (options.sampled_drafts) {
+            const std::size_t bytes = sizeof(ops::SamplingConfig) + std::size_t(d.block) * 4;
+            d.sampling      = DeviceBuffer(bytes);
+            d.host_sampling = std::make_unique<PinnedHostBuffer>(bytes);
+        }
         kv_bytes += d.taps.bytes;
     }
 
@@ -1794,6 +1799,10 @@ struct Executor::Impl {
             const std::size_t r = std::min<std::size_t>(window, std::max<std::size_t>(t, n));
             seed_bytes = sum({r * std::size_t(drafter->targets) * h * 2, r * h * 4, r * h * 2,
                               r * drafter->layers.size() * kLatent * 4, r * 4});
+            if (options.sampled_drafts) { // a sampled step's scores and its sampler
+                seed_bytes += sum({std::size_t(drafter->domain) * 4,
+                                   ops::sampling_workspace_capacity_bytes(drafter->domain, 1, 1)});
+            }
         }
         return pass + std::max({engram_bytes, attention, ffn, head_bytes}) + seed_bytes + gguf_scratch +
                stq_scratch + allocations * kAlign + (32u << 20);
@@ -2694,8 +2703,13 @@ struct Executor::Impl {
         kernels::gemm_f32(e, t, hidden, p.router, x32, logits, stream);
         auto* ids     = alloc<std::int32_t>(pairs);
         auto* weights = alloc<float>(pairs);
+        const ExpertRouteBias held =
+            p.delivery_layer >= 0 && options.expert_route_bias > 0 &&
+                    (!prompt_pass || options.expert_route_bias_prompts)
+                ? delivery->route_bias(std::size_t(p.delivery_layer), options.expert_route_bias)
+                : ExpertRouteBias{};
         kernels::route(logits, p.router_bias, t, e, k, config.routed_scaling_factor, ids, weights,
-                       stream, p.image_bias, p.image_bias != nullptr ? image_mask : nullptr);
+                       stream, p.image_bias, p.image_bias != nullptr ? image_mask : nullptr, held);
         const auto* xb   = static_cast<const __nv_bfloat16*>(x.data);
         if (p.stq) {
             // An STQ drafter block's resident experts: a pair per routed expert of a row through its
@@ -2964,9 +2978,10 @@ struct Executor::Impl {
 
     // The drafter's block over staged rows (the anchor, then the noise token, at the sequence's
     // next positions; then each row's visible position, the block's last): its blocks, the head
-    // over the final norm of the collapsed streams, the Markov chain's greedy drafts and their
-    // confidences, copied to the pinned buffer.
-    void draft_pass(int b) {
+    // over the final norm of the collapsed streams, the Markov chain's greedy drafts (`sampled`:
+    // its draws with the staged config and keys) and their confidences, copied to the pinned
+    // buffer.
+    void draft_pass(int b, bool sampled) {
         Drafter& d = *drafter;
         workspace->reset();
         auto scope     = workspace->scope();
@@ -3000,9 +3015,24 @@ struct Executor::Impl {
         project(x, head, plane, vocab);
         auto* ids = static_cast<std::int32_t*>(d.ids.p);
         CUDA_CHECK(cudaMemcpyAsync(ids, d_tokens.p, 4, cudaMemcpyDeviceToDevice, stream));
-        for (int i = 0; i < b; ++i) {
-            kernels::markov_step(plane + std::size_t(i) * vocab, d.markov_head, d.markov_embed, d.domain,
-                                 ids, i, d.scratch.p, stream);
+        if (!sampled) {
+            for (int i = 0; i < b; ++i) {
+                kernels::markov_step(plane + std::size_t(i) * vocab, d.markov_head, d.markov_embed,
+                                     d.domain, ids, i, d.scratch.p, stream);
+            }
+        } else {
+            auto* scores        = alloc<float>(std::size_t(d.domain));
+            const auto* configs = static_cast<const ops::SamplingConfig*>(d.sampling.p);
+            auto* keys          = reinterpret_cast<std::int32_t*>(
+                static_cast<std::byte*>(d.sampling.p) + sizeof(ops::SamplingConfig));
+            const Tensor row(scores, DType::FP32, {d.domain, 1});
+            for (int i = 0; i < b; ++i) {
+                kernels::markov_scores(plane + std::size_t(i) * vocab, d.markov_head, d.markov_embed,
+                                       d.domain, ids, i, scores, stream);
+                Tensor drawn(ids + i + 1, DType::I32, {1});
+                ops::sample(row, drawn, d.domain, configs, Tensor(keys + i, DType::I32, {1}),
+                            ops::kSamplePurposeDecode, *workspace, stream);
+            }
         }
         kernels::dspark_confidence(h, pre, b, streams, hidden, d.confidence, d.markov_embed, ids,
                                    static_cast<float*>(d.values.p), stream);
@@ -3013,7 +3043,8 @@ struct Executor::Impl {
     }
 
     void draft(std::uint32_t sequence, std::int32_t anchor, std::span<std::int32_t> drafts,
-               std::span<float> confidence) {
+               std::span<float> confidence, const ops::SamplingConfig* sampler = nullptr,
+               std::int32_t length = 0) {
         if (!drafter) { throw std::logic_error("deepseek_v41 draft: no DSpark drafter"); }
         Drafter& d  = *drafter;
         const int b = d.block;
@@ -3033,7 +3064,26 @@ struct Executor::Impl {
             pos[std::size_t(b + i)] = std::int32_t(first) + b - 1;
         }
         stage(tokens, pos, seq);
-        run_graph(32 + std::uint32_t(b), [&] { draft_pass(b); });
+        const bool sampled =
+            options.sampled_drafts && sampler != nullptr && sampler->temperature > 0.0F;
+        if (sampled) {
+            // The target's own draw of draft i's position is keyed (seed, length + i + 1).
+            auto* host            = static_cast<std::byte*>(d.host_sampling->data());
+            ops::SamplingConfig c = *sampler;
+            c.presence_penalty    = 0.0F;
+            c.frequency_penalty   = 0.0F;
+            c.token_counts        = nullptr;
+            c.token_mask          = nullptr;
+            c.token_mask_stride   = 0;
+            c.non_finite_token    = 0;
+            std::memcpy(host, &c, sizeof(c));
+            auto* keys = reinterpret_cast<std::int32_t*>(host + sizeof(c));
+            for (int i = 0; i < b; ++i) { keys[i] = length + i + 1; }
+            CUDA_CHECK(cudaMemcpyAsync(d.sampling.p, host, sizeof(c) + std::size_t(b) * 4,
+                                       cudaMemcpyHostToDevice, stream));
+        }
+        run_graph((sampled ? 0x10000U : 0U) | (32 + std::uint32_t(b)),
+                  [&] { draft_pass(b, sampled); });
         d.copied->record(stream);
         d.copied->synchronize();
         const auto* host = static_cast<const std::int32_t*>(d.host->data());
@@ -3045,6 +3095,7 @@ struct Executor::Impl {
     // Engram rows copied).
     void run(const Pass& s) {
         const int t = s.t;
+        prompt_pass = s.chunk;
         image_mask  = step_images.empty() ? nullptr : static_cast<const std::uint8_t*>(d_image.p) + s.row;
         workspace->reset();
         auto scope = workspace->scope();
@@ -3335,6 +3386,7 @@ struct Executor::Impl {
         };
         // The span's rows a DSpine drafter keeps.
         const int spine_row = spine_start(first, n, state_at);
+        prompt_pass         = true;
         for (std::size_t l = 0; l < layers.size(); ++l) {
             const LayerPlan& p = layers[l];
             const int from     = p.decoder ? decoder_row : 0;
@@ -3734,6 +3786,11 @@ struct Executor::Impl {
                 std::vector<std::int32_t> drafts(std::size_t(drafter->block));
                 std::vector<float> confidence(drafts.size());
                 draft(0, 2, drafts, confidence);
+                if (options.sampled_drafts) {
+                    ops::SamplingConfig sampler;
+                    sampler.temperature = 1.0F;
+                    draft(0, 2, drafts, confidence, &sampler, 1);
+                }
                 reset_state(0);
             }
         }
@@ -4014,8 +4071,9 @@ std::uint32_t Executor::dspark_block() const noexcept {
 }
 
 void Executor::draft(std::uint32_t sequence, std::int32_t anchor, std::span<std::int32_t> drafts,
-                     std::span<float> confidence) {
-    impl_->draft(sequence, anchor, drafts, confidence);
+                     std::span<float> confidence, const ops::SamplingConfig* sampler,
+                     std::int32_t length) {
+    impl_->draft(sequence, anchor, drafts, confidence, sampler, length);
 }
 
 void Executor::draft(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> anchors,
