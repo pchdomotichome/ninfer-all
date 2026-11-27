@@ -70,7 +70,10 @@ from .ternary import (
 
 MTP_BLOCK = LAYERS
 # The storage the GDN controls may have (gdn_control_source).
-GDN_CONTROL_TYPES = ("BF16", "Q8_0")
+GDN_CONTROL_TYPES = ("BF16", "F32", "blocks")
+# "blocks": cualquier tipo de bloque ggml (Q8_0, Q4_0, ...) se dequantiza y se redondea a BF16,
+# que es el operando del Engine. "F32": algunos fines (Coder390 abliterated) lo dejan sin
+# cuantizar y se redondea igual. Es el unico lugar donde un valor cambia (ver cabecera).
 # The storage the output head may have: stored blocks, or BF16 words (bf16_source).
 HEAD_TYPES = ("blocks", "BF16")
 
@@ -246,8 +249,12 @@ def has_mtp(gguf: GGUFFile) -> bool:
     return f"blk.{MTP_BLOCK}.nextn.eh_proj.weight" in gguf.tensors
 
 
-def validate(gguf: GGUFFile) -> None:
-    """Refuse any GGUF that is not a dense Qwen3.5/3.8-27B text tower of stored block types."""
+def validate(gguf: GGUFFile, mtp: bool | None = None) -> None:
+    """Refuse any GGUF that is not a dense Qwen3.5/3.8-27B text tower of stored block types.
+
+    ``mtp`` is what the artifact will carry; when False a GGUF that still stores blk.64 is
+    accepted and that block is ignored (its quant may use a type the converter has no path
+    for, e.g. Q4_1 in some community fins)."""
 
     if any(key.startswith("prism.hadamard.") for key in gguf.kv):
         raise ValueError(
@@ -258,14 +265,16 @@ def validate(gguf: GGUFFile) -> None:
             raise ValueError(
                 f"{gguf.path}: {key} = {gguf.kv.get(key)!r}, expected {expected!r}"
             )
-    mtp = has_mtp(gguf)
+    stored_mtp = has_mtp(gguf)
+    mtp = stored_mtp if mtp is None else mtp
     blocks = gguf.kv.get("qwen35.block_count")
-    if blocks != LAYERS + (1 if mtp else 0):
+    if blocks not in ((LAYERS, LAYERS + 1) if not mtp else (LAYERS + (1 if stored_mtp else 0),)):
         raise ValueError(f"{gguf.path}: {blocks} blocks, expected {LAYERS} (+1 for MTP)")
     expected = expected_tensors(mtp, stored_vocabulary(gguf))
-    if set(gguf.tensors) != set(expected):
-        missing = sorted(set(expected) - set(gguf.tensors))[:5]
-        extra = sorted(set(gguf.tensors) - set(expected))[:5]
+    present = {n for n in gguf.tensors if mtp or not n.startswith(f"blk.{MTP_BLOCK}.")}
+    if present != set(expected):
+        missing = sorted(set(expected) - present)[:5]
+        extra = sorted(present - set(expected))[:5]
         raise ValueError(
             f"{gguf.path}: tensor set mismatch (missing {missing}, extra {extra})"
         )
@@ -577,10 +586,17 @@ def head_source(gguf: GGUFFile) -> tuple[LogicalSource, bool]:
 
 def gdn_control_source(gguf: GGUFFile, tensor: str) -> LogicalSource:
     """A GDN A/B control as its BF16 operand, its value heads in the grouped order: BF16 words
-    as stored, Q8_0 values rounded to BF16."""
+    as stored; any other stored form (a ggml block type such as Q8_0 or Q4_0, or F32) rounded
+    to BF16."""
 
-    if gguf.info(tensor).type_id == GGML_Q8_0:
+    if gguf.info(tensor).type_id in GGUF_FORMATS_BY_TYPE:
         values = untile(_dequantize(gguf, tensor, 0, GDN_VALUE_HEADS).numpy(), 1)
+        return array_source(
+            torch.from_numpy(np.ascontiguousarray(values)).to(torch.bfloat16), tensor
+        )
+    if gguf.info(tensor).type_name == "F32":
+        flat = np.frombuffer(gguf.read_direct(tensor), dtype=np.float32)
+        values = untile(flat.reshape(GDN_VALUE_HEADS, HIDDEN), 1)
         return array_source(
             torch.from_numpy(np.ascontiguousarray(values)).to(torch.bfloat16), tensor
         )
@@ -882,7 +898,7 @@ def qwen3_8_27b_gguf(model, recipe, sources):
     gguf = sources["gguf"]
     if not isinstance(gguf, GGUFFile):
         raise ValueError("--source gguf must name the model's .gguf file")
-    validate(gguf)
+    validate(gguf, mtp="mtp" in model.components)
     vocabulary = stored_vocabulary(gguf)
     check_vocabulary(model, gguf, vocabulary)
     mtp = "mtp" in model.components

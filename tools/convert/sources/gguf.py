@@ -68,6 +68,9 @@ TYPE_IDS = {name: type_id for type_id, name in TYPE_NAMES.items()}
 
 # (elements per block, bytes per block)
 BLOCK_GEOMETRY = {
+    # Q4_1 (ggml type 3): half scale + half min + 16 nibble bytes. Only its geometry is known:
+    # some community fins ship it in the MTP block, which a text-only conversion never reads.
+    3: (32, 20),
     TYPE_F32: (1, 4),
     TYPE_F16: (1, 2),
     TYPE_BF16: (1, 2),

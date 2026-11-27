@@ -25,6 +25,7 @@ from .recipe import Recipe
 from .sources.gguf import GGUFFile, open_gguf
 from .sources.safetensors import SafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
+from .gguf_blocks_moe import RECIPES as GGUF_MOE_RECIPES
 from .gemma4 import ARCHITECTURES as GEMMA4_ARCHITECTURES
 from .gemma4 import RECIPES as GEMMA4_RECIPES
 from .gemma4 import build_model as build_gemma4
@@ -146,7 +147,8 @@ def _layers(value: str):
 
 
 def _function(value: str):
-    recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **QWEN4_EXP_GGUF_RECIPES,
+    recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **GGUF_MOE_RECIPES,
+               **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
                **INKLING2_RECIPES, **DSPINE_RECIPES}
     if value in recipes:
