@@ -103,6 +103,14 @@ struct ChunkMedia {
     std::vector<std::uint32_t> rows;
 };
 
+// One sequence's prompt tokens in a shared prompt pass (Executor::forward_pieces).
+struct PromptPiece {
+    std::uint32_t sequence = 0;
+    std::span<const std::int32_t> tokens;
+    // The logits of the piece's last token: one column of logits() each, in piece order.
+    bool logits = false;
+};
+
 struct ExecutorMemory {
     std::uint64_t kv_bytes        = 0;
     // Beside an elastic expert cache, the full-attention caches grow with their sequences: the
@@ -159,13 +167,19 @@ public:
     [[nodiscard]] ExpertRouteCounts expert_totals() const;
     // The CPU's share of missing experts: its threads and backend, or empty without one.
     [[nodiscard]] std::string expert_cpu_description() const;
-    // Runs up to prefill_chunk tokens at the sequence's next positions and leaves the logits of the
+    // Prompt tokens one forward() may take: prefill_chunk, or with host or disk experts a span of
+    // several chunks (as many as memory allows beside the expert cache), which forward() runs
+    // block by block so that each block's missing experts cross the bus once for all of them.
+    [[nodiscard]] std::uint32_t prompt_step() const noexcept;
+    // Runs up to prompt_step() tokens at the sequence's next positions and leaves the logits of the
     // last `logit_rows` (at most kMaxLogitRows) in logits(). With no logit rows (a chunk whose
     // output nothing reads), a full-attention last block only writes the chunk's keys and values,
     // the bytes the whole block writes, and the assistant drafts after the next chunk. The soft
     // tokens of `media` take the place of their rows' placeholder embeddings, and with the vision
     // config's bidirectional attention a unit's soft tokens see each other in the sliding-window
-    // blocks; a unit must lie whole in one chunk.
+    // blocks; a unit must lie whole in one chunk. A call of more than prefill_chunk tokens (a span)
+    // carries no media, its logit rows lie in its last chunk, and each of its chunks computes the
+    // bits it would alone.
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {});
     // Branches of a text prompt in one pass, each continuing the sequence from its position:
@@ -175,6 +189,17 @@ public:
     // logits(), one column per branch in order. The sequence keeps its position and window.
     void forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                           std::span<const std::uint32_t> lengths);
+    // Text prompt tokens of several sequences (distinct, at most prefill_chunk tokens in all) in
+    // one pass, each piece at its sequence's next positions as forward() runs it: the products,
+    // routers and experts take every piece's rows in one call, the keys, values and attention each
+    // piece's own sequence. A row's arithmetic follows the call's width, as in a decode step of
+    // several sequences. Leaves one logit column per piece that wants it, in piece order; after
+    // a piece without logits the assistant drafts after the sequence's next chunk, as after
+    // forward() without logit rows.
+    void forward_pieces(std::span<const PromptPiece> pieces);
+    // Whether forward_pieces() runs: not with a DSpine drafter, whose pass keeps one sequence's
+    // rows.
+    [[nodiscard]] bool shares_prompt_passes() const noexcept;
     // Whether prompt chunks may carry media.
     [[nodiscard]] bool vision() const noexcept;
     // The device time the last forward() spent on its media (encoding and placing its soft

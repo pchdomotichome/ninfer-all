@@ -352,7 +352,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
                                                     kCausalScoreMaximumTile * sizeof(float))
                                               : std::nullopt),
       ordinary_host(
-          !plan.causal_scoring && plan.speculative_backend == SpeculativeBackend::None
+          !plan.causal_scoring && (plan.speculative_backend == SpeculativeBackend::None ||
+                                   (plan.speculative_backend == SpeculativeBackend::Mtp &&
+                                    plan.max_concurrency > kMaximumSpeculativeRows))
               ? std::make_optional<PinnedHostBuffer>(sizeof(qwen3_5::OrdinaryDecodeIngress) +
                                                      sizeof(qwen3_5::OrdinaryDecodeEgress))
               : std::nullopt),
@@ -547,6 +549,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         replay_fold.has_value() != replay_records.has_value()) {
         throw std::logic_error("ReplaySSM records do not match the sequence plan");
     }
+    if (device.size() == 1) {
+        read_ahead = execution::ExpertReadAhead::plan(parameters, device.device);
+    }
     if (parameters.text.split_execution()) {
         stage_runtime = make_stage_runtime(device, parameters, *state_images, plan);
         if (replay_records) {
@@ -568,7 +573,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             dspine::Target target{
                 .hidden = config.hidden_size,
                 .vocab  = config.vocab_size,
-                .layers = config.num_hidden_layers,
+                .layers = config.stored_layers(),
                 .domain = static_cast<std::int32_t>(
                     parameters.model.resources().public_token_count),
                 .logits = execution::target_logits_dtype(text.output_head),
@@ -762,7 +767,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         throw std::logic_error("MTP decode frame does not match the sequence plan");
     }
     if (io.ordinary.has_value() !=
-        (!causal_scoring && speculative_backend == SpeculativeBackend::None)) {
+        (!causal_scoring && (speculative_backend == SpeculativeBackend::None ||
+                             (speculative_backend == SpeculativeBackend::Mtp &&
+                              max_concurrency > kMaximumSpeculativeRows)))) {
         throw std::logic_error("ordinary decode frame does not match the sequence plan");
     }
     if (io.dflash_prefill.has_value() != is_masked_draft_backend(speculative_backend)) {
@@ -810,6 +817,13 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
 
     set_device_i32(io.text_kv_table_row, 0);
     if (!causal_scoring) { set_device_i32(io.backend_kv_table_row, 0); }
+    if (io.loop_lane_omega.data != nullptr) {
+        // Until a request takes a lane its row runs the model's weight.
+        const std::vector<float> omega(static_cast<std::size_t>(io.loop_lane_omega.ne[0]),
+                                       parameters.text.loop->cd_omega);
+        CUDA_CHECK(ninfer::copy_and_wait(io.loop_lane_omega.data, omega.data(),
+                                         omega.size() * sizeof(float), cudaMemcpyHostToDevice));
+    }
 
     host_tokens = round_host ? static_cast<TokenId*>(round_host->data()) : nullptr;
     if (ordinary_host) {
@@ -975,6 +989,16 @@ void ProgramImpl::bind_steering(const SequencePlanImpl& plan, const Steering* so
 
 void ProgramImpl::write_lane_scales(const SequenceState& sequence,
                                     const PreparedPromptData& prompt) {
+    if (io.loop_lane_omega.data != nullptr) {
+        const std::int32_t row = text_kv_addresses->bound_row(sequence.kv->text);
+        if (row < 0 || row >= io.loop_lane_omega.ne[0]) {
+            throw std::logic_error("a sequence's KV table row has no LoopCD lane");
+        }
+        // A request with thinking off runs without LoopCD-Hidden.
+        const float omega = prompt.loop_cd_off ? 0.0F : parameters.text.loop->cd_omega;
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(io.loop_lane_omega.data) + row, &omega,
+                                   sizeof(omega), cudaMemcpyHostToDevice, device.stream));
+    }
     if (!steering || steering->adapters == 0) { return; }
     const std::int32_t row = text_kv_addresses->bound_row(sequence.kv->text);
     if (row < 0 || static_cast<std::uint32_t>(row) >= max_concurrency) {

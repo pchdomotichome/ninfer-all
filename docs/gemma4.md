@@ -21,8 +21,11 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   final logit soft cap.
 - **The weights stay the release's blocks.** Every matrix is the GGUF's Q4_0 (the tied token table
   Q6_K), imported row for row without requantization (13.4 GiB) and multiplied by the GGUF kernels:
-  vector kernels for up to eight tokens, integer matrix kernels for prompt chunks, the expert
-  products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
+  vector kernels for up to eight tokens and, for host or disk experts the device cache does not hold
+  entirely, for decode and verification calls of 9 to 64 while the CPU computes a share of the
+  misses (the default), otherwise where they are no slower ([GGUF products](gguf.md#products)),
+  integer matrix kernels for prompt chunks and other wider calls, the
+  expert products over the routed experts only. A mixed-format GGUF of the same model (a Q4_K_M
   quantization with Q6_K values, Q5_0 or Q8_0 expert down projections) converts and runs the same
   way, each matrix in its own format.
 - **The full-attention cache holds values only.** Those blocks' keys are their values times the
@@ -45,7 +48,7 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
 - **Images and video.** The release's vision tower (27 blocks of width 1152) turns each picture or
   video frame into soft tokens in the prompt, on the GPU, streamed from pinned host memory, or on
   CPU threads (`--vision-residency`); see [below](#images-and-video).
-- **Requests.** One to eight concurrent sequences (`--max-concurrency`), prompt chunks of 2048
+- **Requests.** One to 64 concurrent sequences (`--max-concurrency`), prompt chunks of 2048
   tokens (1024 or 512 on a card without room for them, [below](#memory-and-context)), prefix
   reuse across turns and requests with host-memory images ([below](#prefix-reuse)), structured
   output, tool calls in Gemma's
@@ -66,6 +69,23 @@ frontend for tokenization, chat templates, output parsing and the serving protoc
   programmatic dependent of the one before it
   ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).
   Greedy decode with MTP drafts on an RTX 5090 went from 371.1 to 382.7 tok/s with the same tokens.
+- **Dense MLP beside the routed experts.** A decode or verification call of up to 8 rows with
+  device experts runs the block's dense MLP on a second stream of its graph, beside the router and
+  the routed experts, and joins it before the FFN combine. Greedy decode of the 26B without drafts
+  went from 388.4 to 436.5 tok/s on an RTX 5090 and from 207.5 to 221.7 on an RTX 3090, with the
+  same tokens. With host or disk experts the dense MLP runs while the missing experts arrive
+  ([expert residency](#expert-residency)).
+- **Expert read-ahead.** With the experts on the GPU, a decode call of one row guesses each MoE
+  block's experts from the block before: its FFN combine also writes its output normalized for the
+  next block's router, which scores it on a side stream, and the next block reads its five likeliest
+  experts' rows into L2 while its attention runs. A card reads at most as many experts as a quarter
+  of its L2 holds, none below two, so an RTX 3090's 6 MiB reads none. The reads change no value.
+  Greedy decode of the 26B without drafts went from 424.1-424.5 to 437.4-437.5 tok/s on an RTX 5090
+  with the same tokens; reading 3, 4, 6, 7 or 8 experts ran 432.3, 434.2, 434.9, 432.4 and 430.4
+  tok/s against 436.9 for five.
+- **Router clears the expert sums.** The decode call's router kernel also zeroes the block's
+  fixed-point expert sums, so the graph has no memset node per MoE block. Greedy decode of the 26B
+  without drafts on an RTX 5090 went from 437.6 to 439.0-439.2 tok/s with the same tokens.
 - **Prompt chunks without logits.** A chunk before the prompt's last, or before a scoring call's
   first scored position, runs its last block only up to the key/value store: that block's attention
   output, MLP and experts feed only the head. The stored rows are those of the whole block, so
@@ -236,8 +256,9 @@ so it takes an unrotated coding at least as fine as the format's keys, or the pa
 for the 4-bit and 2-bit key formats.
 
 A decode step stores its rows into the planes and its attention decodes them as it loads each tile
-into shared memory. A prompt chunk still runs the F16 tensor-core attention: the window before it
-comes back from the sequence's ring, its own rows are stored and replaced by the values they
+into shared memory. A prompt chunk still runs the F16 tensor-core attention, each tile of query
+rows over only the key blocks its rows see (a sliding block's window in the staging ring, a full
+block's causal prefix): the window before it comes back from the sequence's ring, its own rows are stored and replaced by the values they
 represent, and a full-attention block's values come back from the plane up to the chunk's end, so a
 chunk attends to what its decode steps will read. Speculative verification, the assistant's drafts
 and prefix checkpoints read and copy the same planes.
@@ -278,7 +299,7 @@ The startup check counts everything that grows with the context or the sequences
 checkpoints, the prompt chunk's derived keys, F16 values and full-attention mask) and keeps 1.5 GiB
 for the rest of the workspace and the CUDA graphs. A card without that room (a 16 GB one with the
 assistant or the vision tower) prefills in 1,024- or 512-token chunks instead: the check then keeps
-512 MiB, and the chunk's planned workspace with 320 MiB for the CUDA graphs beside it (64 MiB for
+512 MiB, and the chunk's planned workspace with 320 MiB for the CUDA graphs beside it (256 MiB for
 kernel loading when the graphs are off) must fit what the caches leave.
 
 ### Quality and speed
@@ -561,9 +582,10 @@ with strings of `maxLength: 200` and `maxLength: 2800` compiles in 81 ms instead
 its masks inside the strings take 0.04 ms instead of 70-96 ms (one Apple M-series core; Gemma's
 262,144-token vocabulary was not measured).
 
-Every running request must make progress: one that neither computes a prompt chunk nor accepts a
-token for 120 s fails with `inference request made no progress for 120 s` instead of holding its
-sequence.
+Every decoding request must make progress: one that accepts no token for 120 s fails with
+`inference request made no progress for 120 s` instead of holding its sequence. A prompt that waits
+for its turn is not measured: prompts take their steps between decode rounds, text prompts several
+in one pass ([serving](serving.md#execution-behavior)).
 
 ## Images and video
 
@@ -645,6 +667,13 @@ dominate a small one. A follow-up turn over the same picture reuses it without e
   (`ninfer_gemma4_assistant_real_test`, given an artifact). The same test verifies the anchor and
   the drafts in one pass and decodes them one at a time on another sequence: the logits are equal
   bit for bit.
+- Shared prompt passes: `ninfer_gemma4_shared_prompt_real_test` (given an artifact) runs the prompts
+  of four sequences in one pass, one past the 1,024-position window, and again with one cut over two
+  passes. A pass repeats bit for bit, and each prompt reads the same bits beside other prompts of
+  the same lengths. The next decode step lies nearer each prompt run alone than any other prompt run
+  alone, and so do the passes' last logits, all but one in each check. With random tokens the 26B's
+  rows lie up to 17.4 logits from alone (one chunk against two of the same prompt: up to 8.1), the
+  31B's up to 1.3 (1.5).
 - End to end, [`tools/reference/gemma4.py`](../tools/reference/gemma4.py), an FP64 NumPy forward
   of the model over the exactly decoded GGUF, is the oracle. NInfer agrees with it within the
   activation-quantization noise llama.cpp shows against the same oracle: over a 147-token WikiText
@@ -698,12 +727,30 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   land in a whole-layer bank laid out like the resident bank, each expert at its index, so
   consecutive experts arrive in one copy. Two banks let the next layer of a prompt chunk arrive
   while the current one computes (one bank where memory is short). Each prompt chunk needs nearly
-  every expert of every layer, so the expert bank crosses the bus about once per chunk; prompts take
-  the resident chunks of up to 2048 tokens. Between prompts the banks serve as cache slots: once two
-  passes have run without a prompt chunk, a decode or verification miss that the cache does not
-  admit enters a free slot of a lent bank, else the slot of its least routed expert the call does
-  not route, and stays there for later calls; the next prompt chunk reads those slots as misses and
-  takes back the bank it fills.
+  every expert of every layer, so a longer prompt runs its chunks in spans (below) and the expert
+  bank crosses the bus about once per span; prompts take the resident chunks of up to 2048 tokens.
+  Between prompts the banks serve as cache slots: once two passes have run without a prompt chunk,
+  a decode or verification miss that the cache does not admit enters a free slot of a lent bank,
+  else the slot of its least routed expert the call does not route, and stays there for later
+  calls; the next prompt chunk reads those slots as misses and takes back the bank it fills.
+- **Prompt spans.** A prompt step of host or disk experts runs up to eight chunks (16,384 tokens),
+  four or two, within `--max-context`, block by block: every chunk of the span passes a block
+  before any passes the next, so the block's bank is filled once for the span while the next
+  block's bank arrives. Each chunk computes the bits it would alone, so the outputs equal
+  chunk-by-chunk and resident execution. The span keeps its chunks' residual streams (FP32) and
+  normalized inputs (BF16) between blocks, 264 MiB for 16,384 tokens of the 26B. Beside the
+  automatic cache it borrows them from the cache while it runs and takes at most an eighth of the
+  cache and the banks together (a span the cache cannot lend to at that moment runs chunk by
+  chunk); beside a fixed `--expert-cache-mib` they stay in the workspace, at most half the memory
+  left. Where the cache would hold every expert a chunk copies nothing, so prompts run chunk by
+  chunk; so they do where a span's other chunks would copy less than its rows displace from the
+  automatic cache. The startup log names the span (`prompt chunks of 2048 tokens block by block in
+  spans of 16384 tokens`). A span is one prompt step: other requests decode before and after it,
+  not between its chunks, and a request is cancelled and reports its progress at its end. A step
+  that reaches an image or a video frame takes one chunk, a span runs alone (not in a [shared
+  prompt pass](serving.md#execution-behavior)), and a message checkpoint moves to a span's end
+  ([prefix reuse](serving.md#context-cache-of-the-other-families)). Measured: [prompt spans with
+  host and disk experts](performance.md#prompt-spans-with-host-and-disk-experts).
 - **Cache.** `--expert-cache-mib` (default: what is free after startup) holds the experts decode and
   verification route most, by the expert tier every MoE family with host or disk experts shares
   ([the expert cache](qwen3-8-flash-next.md#the-expert-cache)). Its slots form a pool for each size
@@ -720,19 +767,16 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   and seeds the counts. `0` keeps the banks only.
 - **CPU share.** Of a decode or verification call's misses that neither the cache nor the layer's
   bank holds, CPU threads compute a share from the stored blocks while the GPU copies and runs the
-  rest (`--expert-dma-share`, `auto` by default: the split whose copies and CPU products end
-  soonest by earlier calls' times; `--expert-cpu-threads`, one pinned thread per physical core by
-  default, at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows,
-  the BF16 middle quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same
-  2^-32 fixed-point sums ([the CPU share](qwen3-8-flash-next.md#the-cpu-share) describes the
-  arithmetic), so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K,
-  IQ4_NL, IQ1_S, IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS blocks have CPU products; other
-  layers copy every miss.
-  An expert the CPU computed takes no slot; the cache's rounds decide whether it enters.
-  Flash-Next's CPU share also covers the missing experts with at most eight pairs in calls of 9 to
-  64 tokens ([the CPU share](qwen3-8-flash-next.md#the-cpu-share)); Gemma 4 does not have that route
-  yet: its expert kernels take one route per call, and the shared expert delivery serves only narrow
-  calls.
+  rest (`--expert-dma-share`, `auto` by default: the split whose copies and CPU products end soonest
+  by earlier calls' times; `--expert-cpu-threads`, one pinned thread per physical core by default,
+  at most half the process's CPUs). The CPU computes GeGLU over the [gate; up] rows, the BF16 middle
+  quantized as q8_1 and the down rows as the GPU's vector kernels do, into the same 2^-32
+  fixed-point sums ([the CPU share](qwen3-8-flash-next.md#the-cpu-share) describes the arithmetic),
+  so outputs do not depend on the split. Q2_0, Q4_0, Q5_0, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, IQ1_S,
+  IQ1_M, IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ3_S and IQ4_XS blocks have CPU products; other layers
+  copy every miss. An expert the CPU computed takes no slot; the cache's rounds decide whether it
+  enters. A decode or verification call of 9 to 64 tokens has a CPU share when its experts take the
+  vector kernels ([GGUF products](gguf.md#products)); a call on the matrix kernel copies every miss.
 - **Calls.** Vector decode and verification run the cached pairs, then the block's dense MLP
   while the rest arrive, then the rest; both expert stages add to one fixed-point sum, so outputs
   equal resident execution bit for bit. A prompt chunk runs the dense MLP while its experts
@@ -744,7 +788,7 @@ Experts reach the GPU through the shared transport (`core/expert_delivery`):
   chunk's derived keys, F16 values and mask are backed only as far as their sequences reach (in
   256-position tiles, on devices with CUDA virtual memory management), and the cache takes the rest
   of the device. When the next positions need memory the device lacks beside its 320 MiB graph
-  reserve (64 MiB for kernel loading when the graphs are off), the cache gives slots back: it keeps
+  reserve (256 MiB for kernel loading when the graphs are off), the cache gives slots back: it keeps
   its most routed experts, moved by device copies into the slots that stay, and the others leave. A
   reset sequence's rows go back to the device, and the cache takes what is free beyond 256 MiB of
   headroom for the next positions. Startup still checks that every sequence's whole context fits

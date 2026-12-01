@@ -42,6 +42,7 @@ struct Options {
     // The relative size of each device's tensor-parallel share. Empty lets the engine choose.
     std::vector<double> tensor_split;
     ninfer::TensorAttention tensor_attention = ninfer::TensorAttention::Heads;
+    ninfer::ExpertPlacement expert_placement = ninfer::ExpertPlacement::Contiguous;
     ninfer::TensorParallelTransport tensor_parallel_transport =
         ninfer::TensorParallelTransport::Auto;
     ninfer::TensorParallelPartials tensor_parallel_prompt_partials =
@@ -57,11 +58,12 @@ struct Options {
     KvCacheStorage kv_cache = KvCacheStorage::BFloat16;
     bool kv_cache_automatic = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
     LoopKvCache loop_kv     = LoopKvCache::PerPass; // Inkling 2: --loop-kv
+    LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-omega, --loop-cd-ref
     SpeculativeOptions speculative;
     bool enable_vision  = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
     std::uint32_t vision_max_merged_tokens = 16384;
-    bool use_cuda_graph = true;
+    CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4     = false;
     bool lm_head_q6     = false;

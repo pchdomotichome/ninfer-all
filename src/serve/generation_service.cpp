@@ -307,17 +307,19 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.prefill_chunk            = options.prefill_chunk;
     engine_options.decode_rounds_per_prefill = options.decode_rounds_per_prefill;
     engine_options.prefill_stall_budget_ms   = options.prefill_stall_budget_ms;
+    engine_options.prefill_stall_round_budget = options.prefill_stall_round_budget;
     engine_options.fast_prefill_kernel      = options.fast_prefill_kernel;
     engine_options.kv_cache                 = options.kv_cache;
     engine_options.kv_cache_automatic       = options.kv_cache_automatic;
     engine_options.loop_kv                  = options.loop_kv;
+    engine_options.loop_depth               = options.loop_depth;
     engine_options.enable_vision            = options.enable_vision;
     engine_options.grafts                   = options.grafts;
     options.steering.apply(engine_options);
     options.prompt_routes.apply(engine_options);
     engine_options.vision_residency         = options.vision_residency;
     engine_options.vision_max_merged_tokens = options.vision_max_merged_tokens;
-    engine_options.use_cuda_graph           = options.use_cuda_graph;
+    engine_options.cuda_graph_mode          = options.cuda_graph_mode;
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
     engine_options.lm_head_q4               = options.lm_head_q4;
     engine_options.lm_head_q6               = options.lm_head_q6;
@@ -353,6 +355,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.tensor_parallel          = options.tensor_parallel;
     engine_options.tensor_split             = options.tensor_split;
     engine_options.tensor_attention         = options.tensor_attention;
+    engine_options.expert_placement         = options.expert_placement;
     engine_options.tensor_parallel_transport = options.tensor_parallel_transport;
     engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     engine_options.invariant_attention      = options.invariant_attention;
@@ -778,14 +781,9 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
         // Inkling 2 opens its thinking blocks itself, whatever the prompt ends with; Flint and
         // Gemma 4 open their reasoning themselves while the template leaves thinking on. Their chat
         // requests keep their thinking budget.
-        const std::string architecture = engine_->load_summary().architecture;
-        const bool model_opens_thinking =
-            !request.raw_prompt &&
-            (architecture == "Inkling2ForCausalLM" ||
-             ((architecture == "FlintForCausalLM" || architecture == "Gemma4ForCausalLM") &&
-              semantics.enable_thinking != false));
-        prepared.enable_thinking = prompt.summary().starts_in_reasoning || model_opens_thinking;
-        if (model_opens_thinking && semantics.enable_thinking == false) {
+        const ninfer::PromptSummary summary = prompt.summary();
+        prepared.enable_thinking = summary.starts_in_reasoning || summary.model_opens_reasoning;
+        if (summary.model_opens_reasoning && semantics.enable_thinking == false) {
             // `enable_thinking: false` or a forced call set the lowest effort, at which Inkling may
             // still open a thinking block: the budget and the loop guard hold for it as well.
             request_options.execution.thinking.budget = request.thinking_budget
@@ -959,6 +957,7 @@ GenerationOutcome GenerationService::run(PreparedRequest& prepared, const Stream
     outcome.reasoning_tokens    = static_cast<int>(result.reasoning_tokens);
     outcome.thinking            = result.thinking;
     outcome.bad_words           = result.bad_words;
+    outcome.kv_parks            = result.kv_parks;
     outcome.finish_reason       = result.finish_reason;
     outcome.matched_stop_string = std::move(result.matched_stop_string);
 

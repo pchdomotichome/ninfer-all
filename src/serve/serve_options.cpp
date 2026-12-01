@@ -1,6 +1,7 @@
 #include "serve/serve_options.h"
 #include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
+#include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/option_layers.h"
 #include "product/ngram_table_options.h"
@@ -191,7 +192,8 @@ constexpr std::string_view kContextCapacitySettings[] = {
 bool router_option(std::string_view argument) {
     return argument == "--models-dir" || argument == "--models-preset" ||
            argument == "--models-max" || argument == "--sleep-idle-seconds" ||
-           argument == "--unload-idle-seconds";
+           argument == "--unload-idle-seconds" || argument == "--models-switch-seconds" ||
+           argument == "--models-hold-seconds";
 }
 
 ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::string>& arguments,
@@ -231,8 +233,11 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
            "                                others generate (0: chunk / 64; 1 alternates)\n"
-           "  --prefill-stall-budget-ms N   cut a prefill step to about N ms while others\n"
-           "                                generate (0: the whole chunk; Qwen3.5 family)\n"
+           "  --prefill-stall-budget-ms N|round\n"
+           "                                cut a prefill step to about N ms, or to about one\n"
+           "                                decode round, while others generate (0: the\n"
+           "                                whole chunk; default round past\n"
+           "                                --max-concurrency 8, else 0; Qwen3.5 family)\n"
            "  --default-max-tokens N        output limit of a request that sets none\n"
            "                                (default: the largest budget that still lets\n"
            "                                every lane be admitted at once, the remaining\n"
@@ -253,6 +258,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
            std::string(product::kTensorAttentionHelp) +
+           std::string(product::kExpertPlacementHelp) +
            std::string(product::kTensorParallelTransportHelp) +
            std::string(product::kTensorParallelPartialsHelp) +
            std::string(product::kInvariantAttentionHelp) +
@@ -270,6 +276,8 @@ std::string serve_usage_text(const char* argv0) {
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
+           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
+           "                                Windows and WSL2, which decode eagerly by default\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
@@ -343,6 +351,11 @@ std::string serve_usage_text(const char* argv0) {
            "  --sleep-idle-seconds N        put a model idle for N s to sleep (needs\n"
            "                                --model-suspend); also without a router\n"
            "  --unload-idle-seconds N       unload a model idle for N s\n"
+           "  --models-switch-seconds N     after N s without room, the least recently used\n"
+           "                                busy model takes no new requests and makes way\n"
+           "                                once its own are done (default 30, 0 = never)\n"
+           "  --models-hold-seconds N       a model loaded less than N s ago is not made to\n"
+           "                                make way (default 60)\n"
            "\n"
            "MODEL SUSPEND\n"
            "  --model-suspend               enable POST /v1/models/{id}/suspend and /resume\n"
@@ -361,8 +374,8 @@ std::string serve_usage_text(const char* argv0) {
            "KV CACHE\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
-           "                                checkpoint catalog); auto sizes the pool from\n"
-           "                                free memory\n"
+           "                                checkpoint catalog up to 8 requests, auto past\n"
+           "                                them); auto sizes the pool from free memory\n"
            "  --kv-headroom-mib N           memory --kv-capacity auto leaves free (default\n"
            "                                " +
            std::to_string(kDefaultKvCapacityHeadroomBytes / (1024ULL * 1024ULL)) +
@@ -377,6 +390,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
+           std::string(product::kLoopDepthHelp) +
            "\n"
            "CONTEXT CACHE\n"
            "  The hybrid prefix cache is the default. Pipeline --devices, --no-prefix-reuse,\n"
@@ -919,11 +933,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (arg == "--prefill-stall-budget-ms") {
-            options.prefill_stall_budget_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
-                require_value("--prefill-stall-budget-ms"), "prefill-stall-budget-ms"));
-            if (options.prefill_stall_budget_ms > 60000) {
-                throw std::invalid_argument("--prefill-stall-budget-ms must be in [0,60000]");
+            const std::string value = require_value("--prefill-stall-budget-ms");
+            if (value == "round") {
+                options.prefill_stall_budget_ms    = 0;
+                options.prefill_stall_round_budget = true;
+                continue;
             }
+            options.prefill_stall_budget_ms = static_cast<std::uint32_t>(
+                parse_nonnegative_int(value.c_str(), "prefill-stall-budget-ms"));
+            if (options.prefill_stall_budget_ms > 60000) {
+                throw std::invalid_argument("--prefill-stall-budget-ms must be in [0,60000] or round");
+            }
+            options.prefill_stall_round_budget = false;
             continue;
         }
         if (product::switch_option(arg, "fast-prefill-kernel",
@@ -1367,6 +1388,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                                           [&] { return require_value(arg.c_str()); })) {
             continue;
         }
+        if (product::parse_loop_depth_option(arg, options.loop_depth,
+                                             [&] { return require_value(arg.c_str()); })) {
+            continue;
+        }
         if (arg == "--stage-layers") {
             options.stage_layers = parse_stage_layers(require_value("--stage-layers"));
             continue;
@@ -1376,6 +1401,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--tensor-split") {
             options.tensor_split = product::parse_tensor_split(require_value("--tensor-split"));
+            continue;
+        }
+        if (arg == "--expert-placement") {
+            options.expert_placement =
+                product::parse_expert_placement(require_value("--expert-placement"));
             continue;
         }
         if (arg == "--tensor-attention") {
@@ -1536,7 +1566,9 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             vision_max_merged_explicit       = true;
             continue;
         }
-        if (product::switch_option(arg, "cuda-graph", [&](bool on) { options.use_cuda_graph = on; })) {
+        if (product::switch_option(arg, "cuda-graph", [&](bool on) {
+                options.cuda_graph_mode = on ? CudaGraphMode::On : CudaGraphMode::Off;
+            })) {
             continue;
         }
         if (arg == "--gpu-clock-floor") {
@@ -1694,6 +1726,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--unload-idle-seconds") {
             options.unload_idle_seconds = static_cast<std::uint32_t>(parse_nonnegative_int(
                 require_value("--unload-idle-seconds"), "unload-idle-seconds"));
+            continue;
+        }
+        if (arg == "--models-switch-seconds") {
+            options.models_switch_seconds = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--models-switch-seconds"), "models-switch-seconds"));
+            continue;
+        }
+        if (arg == "--models-hold-seconds") {
+            options.models_hold_seconds = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--models-hold-seconds"), "models-hold-seconds"));
             continue;
         }
         if (arg == "--suspend-snapshot") {
@@ -1921,8 +1963,12 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             : ContextCacheMode::Legacy;
     if (!kv_capacity_explicit) {
         // The hybrid cache turns every Device page no active request holds into block cache, so
-        // it sizes the KV pool to free VRAM unless a capacity is given.
-        options.kv_capacity = options.context_cache.mode == ContextCacheMode::Hybrid
+        // it sizes the KV pool to free VRAM unless a capacity is given. The checkpoint catalog
+        // shares one --max-context window among up to eight requests; past eight that window
+        // holds too few pages to give each request one (2048 tokens are 32 pages of 64), so the
+        // pool takes free VRAM too, up to a window per request.
+        options.kv_capacity = options.context_cache.mode == ContextCacheMode::Hybrid ||
+                                      options.max_concurrency > kMaximumSpeculativeRows
                                   ? KvCapacityPolicy::automatic()
                                   : KvCapacityPolicy::explicit_capacity(options.max_context);
     }
@@ -2043,6 +2089,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     product::check_tensor_split(options.tensor_split, options.devices.size(),
                                 options.tensor_parallel);
     product::check_tensor_attention(options.tensor_attention, options.tensor_parallel);
+    product::check_expert_placement(options.expert_placement, options.tensor_parallel);
     product::check_tensor_parallel_transport(options.tensor_parallel_transport,
                                              options.tensor_parallel);
     product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,
@@ -2093,16 +2140,18 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw std::invalid_argument("--max-concurrency must be in [1," +
                                     std::to_string(kMaximumConcurrency) + "] or auto");
     }
-    if (options.speculative.backend != SpeculativeBackend::None) {
+    // MTP drafts while at most kMaximumSpeculativeRows requests decode and runs ordinary rounds
+    // past that; a block drafter's slots serve at most that many requests.
+    if (options.speculative.backend != SpeculativeBackend::None &&
+        options.speculative.backend != SpeculativeBackend::Mtp) {
         if (options.max_concurrency_auto) {
             options.max_concurrency = std::min(options.max_concurrency, kMaximumSpeculativeRows);
         } else if (options.max_concurrency > kMaximumSpeculativeRows) {
             throw product::OptionConflict(
                 {"spec", "max-concurrency"},
-                "--spec runs at most " + std::to_string(kMaximumSpeculativeRows) +
-                    " requests at once; past that a round of drafts costs more than it saves. "
-                    "Use --max-concurrency " + std::to_string(kMaximumSpeculativeRows) +
-                    " or less, or --spec none");
+                "a block drafter runs at most " + std::to_string(kMaximumSpeculativeRows) +
+                    " requests at once. Use --max-concurrency " +
+                    std::to_string(kMaximumSpeculativeRows) + " or less, --spec mtp or --spec none");
         }
     }
     if (!options.max_pending_requests_given) {
@@ -2143,7 +2192,7 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw product::OptionConflict({"default-reasoning-effort", "thinking"},
                                       "--default-reasoning-effort conflicts with --no-thinking");
     }
-    if (options.cuda_graph_allowance_mib != 0 && !options.use_cuda_graph) {
+    if (options.cuda_graph_allowance_mib != 0 && options.cuda_graph_mode == CudaGraphMode::Off) {
         throw product::OptionConflict(
             {"cuda-graph-allowance-mib", "cuda-graph"},
             "--cuda-graph-allowance-mib requires CUDA graphs (omit --no-cuda-graph)");

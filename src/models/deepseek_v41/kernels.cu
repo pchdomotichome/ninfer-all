@@ -1,8 +1,11 @@
 #include "models/deepseek_v41/kernels.h"
 
 #include "core/device_launch.h"
+#include "ops/common/radix_select.cuh"
 #include "ops/common/route_order.cuh"
+#include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
+#include "ops/linear/gguf/matrix_activation.cuh"
 
 #include <cublas_v2.h>
 #include <cuda_bf16.h>
@@ -767,12 +770,27 @@ __global__ void __launch_bounds__(kScoreKeys) index_scores_kernel(ScoreArgs a) {
 
 constexpr int kSelectThreads = 1024;
 
+using ops::radix_select_compact;
+using ops::radix_select_threshold;
+using ops::RadixSelectStorage;
+
 // The order-preserving key of a score: larger scores have larger keys, both zeros the same one.
 __device__ __forceinline__ unsigned order_key(float v) {
     const unsigned u = v == 0.0f ? 0u : __float_as_uint(v);
     return (u & 0x80000000u) != 0 ? ~u : (u | 0x80000000u);
 }
 __device__ __forceinline__ bool selectable(float v) { return v != -INFINITY && !isnan(v); }
+
+// The order key of values[i] and whether it is selectable, for ops/common/radix_select.cuh.
+struct SelectableKey {
+    const float* values;
+    __device__ unsigned operator()(int i, bool& valid) const {
+        const float v = values[i];
+        valid         = selectable(v);
+        return order_key(v);
+    }
+};
+__device__ __forceinline__ SelectableKey selectable_key(const float* values) { return {values}; }
 
 // Exclusive prefix sum over the block (kSelectThreads threads) of one value per thread, and the
 // block's total.
@@ -799,12 +817,11 @@ __device__ int block_scan(int v, int& total) {
 }
 
 // The k-th largest selectable key of values[0, n) by a radix select over the block, and how many
-// values equal to it the k largest take (lower index first): `threshold` and `equal`. With fewer
-// than k selectable values every one of them is taken (equal = -1).
-__device__ void radix_threshold(const float* values, int n, int k, unsigned& threshold, int& equal) {
-    __shared__ int histogram[256];
-    __shared__ unsigned s_prefix;
-    __shared__ int s_remaining, s_count;
+// values equal to it the k largest take (lower index first): `threshold` and `equal`. With at most
+// k selectable values every one of them is taken (threshold 0, below every selectable key).
+__device__ void radix_threshold(const float* values, int n, int k, RadixSelectStorage& storage,
+                                unsigned& threshold, int& equal) {
+    __shared__ int s_count;
     if (threadIdx.x == 0) { s_count = 0; }
     __syncthreads();
     int count = 0;
@@ -814,53 +831,10 @@ __device__ void radix_threshold(const float* values, int n, int k, unsigned& thr
     __syncthreads();
     if (s_count <= k) {
         threshold = 0;
-        equal     = -1;
+        equal     = 0;
         return;
     }
-    unsigned prefix = 0, mask = 0;
-    int remaining   = k;
-    for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = threadIdx.x; i < 256; i += kSelectThreads) { histogram[i] = 0; }
-        __syncthreads();
-        for (int i = threadIdx.x; i < n; i += kSelectThreads) {
-            const float v = values[i];
-            if (!selectable(v)) { continue; }
-            const unsigned key = order_key(v);
-            if ((key & mask) == prefix) { atomicAdd(&histogram[(key >> shift) & 0xFFu], 1); }
-        }
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            int above = 0, digit = 255;
-            for (; digit > 0; --digit) {
-                if (above + histogram[digit] >= remaining) { break; }
-                above += histogram[digit];
-            }
-            s_prefix    = prefix | (unsigned(digit) << shift);
-            s_remaining = remaining - above;
-        }
-        __syncthreads();
-        prefix    = s_prefix;
-        remaining = s_remaining;
-        mask |= 0xFFu << shift;
-        __syncthreads();
-    }
-    threshold = prefix;
-    equal     = remaining;
-}
-
-// Whether value i is among the k largest, given radix_threshold's result: called by every thread
-// for consecutive chunks of kSelectThreads indices in order; `equal_seen` counts the equal values
-// of the earlier chunks.
-__device__ __forceinline__ bool chosen(float v, bool in_range, unsigned threshold, int equal,
-                                       int& equal_seen) {
-    const bool ok = in_range && selectable(v);
-    if (equal < 0) { return ok; }
-    const unsigned key = ok ? order_key(v) : 0;
-    const bool same    = ok && key == threshold;
-    int total          = 0;
-    const int before   = block_scan(same ? 1 : 0, total) + equal_seen;
-    equal_seen += total;
-    return ok && (key > threshold || (same && before < equal));
+    radix_select_threshold<kSelectThreads>(selectable_key(values), n, k, storage, threshold, equal);
 }
 
 // How many of the listed columns (`blocks` ascending blocks of `block` positions) stand for
@@ -890,22 +864,15 @@ __global__ void __launch_bounds__(kSelectThreads)
                                : nullptr;
     const int columns =
         list != nullptr ? listed_below(list, listed.counts[t / listed.group], listed.block, n) : n;
+    __shared__ RadixSelectStorage storage;
     unsigned threshold = 0;
     int equal          = 0;
-    radix_threshold(row, columns, k, threshold, equal);
-    int equal_seen = 0, written = 0;
-    for (int base = 0; base < columns; base += kSelectThreads) {
-        const int i   = base + threadIdx.x;
-        const float v = i < columns ? row[i] : -INFINITY;
-        const bool c  = chosen(v, i < columns, threshold, equal, equal_seen);
-        int total     = 0;
-        const int at  = block_scan(c ? 1 : 0, total) + written;
-        if (c && at < k) {
-            out[std::int64_t(t) * k + at] =
-                list != nullptr ? list[i / listed.block] * listed.block + i % listed.block : i;
-        }
-        written += total;
-    }
+    radix_threshold(row, columns, k, storage, threshold, equal);
+    std::int32_t* own = out + std::int64_t(t) * k;
+    const int written = radix_select_compact<kSelectThreads>(
+        selectable_key(row), columns, threshold, equal, storage, [&](int i, int at) {
+            own[at] = list != nullptr ? list[i / listed.block] * listed.block + i % listed.block : i;
+        });
     for (int i = written + threadIdx.x; i < k; i += kSelectThreads) {
         out[std::int64_t(t) * k + i] = -1;
     }
@@ -929,17 +896,13 @@ __global__ void __launch_bounds__(kSelectThreads)
         maxima[b] = b == blocks - 1 ? INFINITY : m;
     }
     __syncthreads();
+    __shared__ RadixSelectStorage storage;
     unsigned threshold = 0;
     int equal          = 0;
-    radix_threshold(maxima, blocks, keep, threshold, equal);
-    int equal_seen = 0;
-    for (int base = 0; base < blocks; base += kSelectThreads) {
-        const int b   = base + threadIdx.x;
-        const float v = b < blocks ? maxima[b] : -INFINITY;
-        if (chosen(v, b < blocks, threshold, equal, equal_seen)) {
-            atomicOr(bits + b / 32, 1U << (b % 32));
-        }
-    }
+    radix_threshold(maxima, blocks, keep, storage, threshold, equal);
+    radix_select_compact<kSelectThreads>(
+        selectable_key(maxima), blocks, threshold, equal, storage,
+        [bits](int b, int) { atomicOr(bits + b / 32, 1U << (b % 32)); });
 }
 
 // Group blockIdx.x's listed blocks: the set bits of its rows' masks, in ascending order.
@@ -1265,26 +1228,29 @@ __global__ void route_kernel(const float* __restrict__ logits, const float* __re
                              int experts, int top_k, float scale, std::int32_t* __restrict__ ids,
                              float* __restrict__ weights, const float* __restrict__ image_bias,
                              const std::uint8_t* __restrict__ image, ExpertRouteBias held) {
-    __shared__ float sel[kMaxExperts];
+    __shared__ float cand[kMaxExperts / 32 * kMaxTopK];
+    __shared__ int cand_id[kMaxExperts / 32 * kMaxTopK];
     __shared__ float chosen_s[kMaxTopK];
     __shared__ int chosen_id[kMaxTopK];
     const int t = blockIdx.x, e = threadIdx.x;
     if (image != nullptr && image[t]) { bias = image_bias; }
-    float s = 0.0f;
+    float s = 0.0f, mine = -INFINITY;
     if (e < experts) {
         const float x  = logits[std::int64_t(t) * experts + e];
         const float sp = x > 20.0f ? x : log1pf(expf(x));
         s              = sqrtf(sp);
-        sel[e]         = ops::route_order(s + bias[e] + expert_route_bonus(held, e));
+        mine           = ops::route_order(s + bias[e] + expert_route_bonus(held, e));
+    }
+    // The top_k ranked among each warp's best top_k (ops/common/route_rank.cuh).
+    const int in_warp = ops::warp_route_rank(mine);
+    if (in_warp < top_k) {
+        cand[(e >> 5) * top_k + in_warp]    = mine;
+        cand_id[(e >> 5) * top_k + in_warp] = e;
     }
     __syncthreads();
-    if (e < experts) {
-        const float mine = sel[e];
-        int rank         = 0;
-        for (int j = 0; j < experts; ++j) {
-            const float other = sel[j];
-            rank += (other > mine || (other == mine && j < e)) ? 1 : 0;
-        }
+    if (e < experts && in_warp < top_k) {
+        const int rank =
+            ops::candidate_route_rank(cand, cand_id, int(blockDim.x >> 5) * top_k, mine, e);
         if (rank < top_k) {
             chosen_s[rank]  = s;
             chosen_id[rank] = e;
@@ -1311,6 +1277,30 @@ __global__ void clamped_swiglu_kernel(const float* __restrict__ x, std::int64_t 
     out[r * out_stride + i] =
         __float2bfloat16(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
 }
+
+// clamped_swiglu_kernel's middles of pair p, values i0 .. i0 + 3, for
+// quantize_moe_glu_activation.
+struct ClampedSwigluMiddle {
+    const float* __restrict__ x;
+    int width;
+    float limit;
+    const float* __restrict__ scale;
+    int per_token;
+
+    __device__ __forceinline__ float4 operator()(int p, int i0) const {
+        const float sc  = scale != nullptr ? scale[p / per_token] : 1.0f;
+        const float* row = x + std::int64_t(p) * 2 * width;
+        const float4 g4  = *reinterpret_cast<const float4*>(row + i0);
+        const float4 u4  = *reinterpret_cast<const float4*>(row + width + i0);
+        const auto one   = [this, sc](float a, float b) {
+            const float g = bf16r(a * sc);
+            const float u = bf16r(b * sc);
+            return __bfloat162float(__float2bfloat16(ops::portable_silu(fminf(g, limit)) *
+                                                     fminf(fmaxf(u, -limit), limit)));
+        };
+        return make_float4(one(g4.x, u4.x), one(g4.y, u4.y), one(g4.z, u4.z), one(g4.w, u4.w));
+    }
+};
 
 __global__ void moe_combine_kernel(MoeCombineArgs a) {
     const int t = blockIdx.y;
@@ -1811,6 +1801,18 @@ void clamped_swiglu(const float* x, std::int64_t x_stride, int rows, int width, 
     clamped_swiglu_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
         x, x_stride, width, limit, scale, std::max(per_token, 1), out, out_stride);
     check_launch("clamped_swiglu");
+}
+
+void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, const float* scale,
+                           int per_token, const ops::gguf::MoeMatrixActivation& plan,
+                           const ops::gguf::MoeRouting& routing, void* out, cudaStream_t stream) {
+    if (width % 32 != 0 || plan.k != width) {
+        throw std::invalid_argument("deepseek_v41 clamped_swiglu_matrix: whole 32-value groups");
+    }
+    if (pairs <= 0) { return; }
+    ops::gguf::quantize_moe_glu_activation(
+        plan, routing, pairs,
+        ClampedSwigluMiddle{x, width, limit, scale, std::max(per_token, 1)}, out, stream);
 }
 
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,

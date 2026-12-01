@@ -22,6 +22,7 @@
 #include "ninfer/ops/context_kv_materialize.h"
 #include "ninfer/ops/dynamic_grouped_conv.h"
 #include "ninfer/ops/logprob_topk.h"
+#include "ninfer/ops/loop.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/linear_topk.h"
 #include "ninfer/ops/gdn_gating_proj.h"
@@ -301,7 +302,9 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                 *builder_pointers[part.rank],
                 GdnReplayRecordSpec{
                     .layers          = static_cast<std::int32_t>(part.layers),
-                    .record_capacity = static_cast<std::int32_t>(plan.max_concurrency),
+                    // Only a speculative round, of at most kMaximumSpeculativeRows rows, keeps them.
+                    .record_capacity = static_cast<std::int32_t>(
+                        std::min(plan.max_concurrency, kMaximumSpeculativeRows)),
                     .width           = static_cast<std::int32_t>(widest_verify_window(plan) + 1U),
                     .conv_channels =
                         part.conv_channels != 0
@@ -391,7 +394,11 @@ PersistentLayout persistent_layout(const SequencePlanImpl& plan) {
                      .verify_window  = widest_verify_window(plan),
                      .backend        = plan.speculative_backend,
                      .causal_scoring = plan.causal_scoring,
-                     .logits_dtype = execution::target_logits_dtype(parameters.text.output_head)});
+                     .logits_dtype = execution::target_logits_dtype(parameters.text.output_head),
+                     .loop_lanes   = (parameters.text.loop && parameters.text.loop->contrasts()) ? plan.max_concurrency : 0U,
+                     .loop_columns = (parameters.text.loop && parameters.text.loop->contrasts())
+                                         ? static_cast<std::uint32_t>(stage_boundary_columns(plan))
+                                         : 0U});
     out.prefill_hidden =
         add_tensor(builder, DType::BF16, {dimension(config.hidden_size), effective_prefill_chunk},
                    "step prefill hidden");
@@ -606,10 +613,63 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 add_scratch(layout, p, first, last, wide_verification);
             }
         };
+        // A loop visit's low-rank update: u (FP32, at most 128 rank rows), held from before the
+        // projection it runs beside until the update lands.
+        const auto loop_update_u = [&] { (void)layout.alloc(DType::FP32, {128, last}); };
         const auto plan_block = [&](const execution::BlockParameters& block, bool attention_runs,
-                                    const TextConfig& share) {
+                                    const TextConfig& share,
+                                    const execution::LoopVisitParameters* visit) {
+            const bool updates = visit != nullptr && visit->updates;
+            if (visit != nullptr && visit->entry) {
+                scratch(layout, ops::loop_entry_workspace_bytes(visit->entry->down.ne[1], first,
+                                                                last));
+            }
+            if (visit != nullptr && visit->mixer) {
+                scratch(layout, ops::loop_mix_workspace_bytes(visit->mixer->down.ne[1], first, last));
+            }
             if (attention_runs || std::holds_alternative<execution::GdnParameters>(block.mixer)) {
                 auto stage = layout.scope();
+                if (updates) {
+                    // The primal normed hidden, the controls or the primal gated attention, the
+                    // projected plane, the primal normed output and the inputs' u.
+                    const auto hidden = dimension(config.hidden_size);
+                    (void)workspace::matrix(layout, DType::BF16, hidden, last);
+                    (void)layout.alloc(DType::FP32, {128, last});
+                    if (std::holds_alternative<execution::AttentionParameters>(block.mixer)) {
+                        (void)workspace::matrix(layout, DType::BF16,
+                                                dimension(config.attention->query_width()), last);
+                        loop_update_u();
+                    } else {
+                        const auto& gdn = std::get<execution::GdnParameters>(block.mixer);
+                        const auto heads = dimension(config.gdn->linear_num_value_heads);
+                        (void)workspace::matrix(layout, DType::BF16, heads, last);
+                        (void)workspace::matrix(layout, DType::BF16, heads, last);
+                        {
+                            auto control = layout.scope();
+                            (void)workspace::matrix(layout, DType::BF16, 2 * heads, last);
+                            if (const auto* pair =
+                                    std::get_if<ops::PairedProjectionWeights>(&gdn.control)) {
+                                scratch(layout, std::max(ops::linear_workspace_capacity_bytes(
+                                                             pair->first.qtype, pair->first.n,
+                                                             pair->first.k, pair->policy, first,
+                                                             last),
+                                                         ops::linear_workspace_capacity_bytes(
+                                                             pair->second.qtype, pair->second.n,
+                                                             pair->second.k, pair->policy, first,
+                                                             last)));
+                            } else {
+                                linear_scratch(layout,
+                                               std::get<execution::LinearParameters>(gdn.control),
+                                               first, last);
+                            }
+                        }
+                        (void)workspace::gdn_prefill_conv(layout, config, last);
+                        scratch(layout, execution::gdn_projection_workspace_bytes(gdn, first, last));
+                        (void)workspace::matrix(layout, DType::BF16,
+                                                dimension(config.gdn->value_width()), last);
+                        loop_update_u();
+                    }
+                }
                 if (const auto* attention =
                         std::get_if<execution::AttentionParameters>(&block.mixer)) {
                     (void)workspace::text_attention_projection(layout, config, last);
@@ -664,6 +724,24 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
             auto stage = layout.scope();
             (void)workspace::post_mixer_hidden(layout, config, last);
             const bool verify = phase == TextPhase::Verify;
+            if (const auto* dense = std::get_if<execution::DenseParameters>(&block.ffn);
+                updates && dense != nullptr) {
+                // TextContext::loop_mlp: gate and up, the up update's u, the products' scratch,
+                // the activation and the down update's u.
+                const auto& gu           = dense->gate_up.weight;
+                const std::int32_t inter = dense->up ? gu.n : gu.n / 2;
+                (void)layout.alloc(DType::BF16, {2 * inter, last});
+                loop_update_u();
+                {
+                    auto call = layout.scope();
+                    linear_scratch(layout, dense->gate_up, first, last);
+                    if (dense->up) { linear_scratch(layout, *dense->up, first, last); }
+                }
+                (void)layout.alloc(DType::BF16, {inter, last});
+                loop_update_u();
+                residual_scratch(dense->down);
+                return;
+            }
             scratch(layout,
                     std::max(execution::ffn_workspace_bytes(block.ffn, first, last, false, verify,
                                                             wide_verification, partial),
@@ -683,13 +761,35 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         const auto holds_attention = [&](std::size_t rank) {
             return shares.empty() || shares[rank].attention->num_key_value_heads != 0;
         };
+        // A loop adapter's pass states, held while the layers run (TextContext::run_stage_layers).
+        const execution::LoopParameters* const loop =
+            parameters.text.loop && parameters.text.loop->passes > 1 ? &*parameters.text.loop
+                                                                     : nullptr;
+        if (loop != nullptr) {
+            const auto hidden = dimension(config.hidden_size);
+            (void)workspace::matrix(layout, DType::BF16, hidden, last);
+            (void)workspace::matrix(layout, DType::BF16, hidden, last);
+            if (loop->cd_reference_first && loop->passes >= 3) {
+                (void)workspace::matrix(layout, DType::BF16, hidden, last);
+            }
+            // A narrow call's mixer products of a pass and their statistics
+            // (TextContext::loop_mixes_together).
+            const std::int32_t mix_rank = loop->pass_mixer_rank();
+            if (mix_rank != 0 && first <= execution::kLoopMixTogetherColumns) {
+                const std::int32_t columns = std::min(last, execution::kLoopMixTogetherColumns);
+                (void)layout.alloc(DType::FP32, {mix_rank, columns});
+                (void)layout.alloc(DType::FP32, {columns});
+            }
+        }
         for (std::size_t layer = 0; layer < parameters.text.layers.size(); ++layer) {
             plan_block(parameters.text.layers[layer], holds_attention(0),
-                       shares.empty() ? config : shares[0]);
+                       shares.empty() ? config : shares[0],
+                       loop != nullptr ? &loop->visits[layer] : nullptr);
             // Every rank's scratch has rank 0's size, so it holds the largest share's needs.
             for (std::size_t rank = 1; rank <= parameters.text.rank_layers.size(); ++rank) {
                 plan_block(parameters.text.rank_layers[rank - 1][layer], holds_attention(rank),
-                           shares[rank]);
+                           shares[rank],
+                           loop != nullptr ? &loop->visit(rank, layer) : nullptr);
             }
         }
         // A prompt chunk projects only its last column through the head; a verify round projects
@@ -1028,10 +1128,15 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
         out.mtp_round = std::max({accept, finish(mtp_batch), finish(mtp_ar), finish(mtp_proposal)});
         out.ordinary_round = std::max(out.ordinary_round, finish(mtp_align));
 
+        // Speculative rounds take at most kMaximumSpeculativeRows rows; the wider ordinary rounds
+        // add the MTP layer's alignment, one column per row.
+        const auto speculative_rows =
+            static_cast<std::int32_t>(std::min(plan.max_concurrency, kMaximumSpeculativeRows));
         for (std::int32_t batch = 1; batch <= static_cast<std::int32_t>(plan.max_concurrency);
              ++batch) {
             std::size_t target_bytes = 0;
             for (const std::int32_t width : round_widths) {
+                if (batch > speculative_rows) { break; }
                 const std::int32_t aggregate = batch * width;
                 WorkspaceLayoutBuilder target;
                 matrix(target, DType::BF16, dimension(config.hidden_size), aggregate);
@@ -1065,6 +1170,12 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                 mtp_post_mixer(layout, tokens, tokens);
             };
 
+            if (batch > speculative_rows) {
+                WorkspaceLayoutBuilder ordinary_alignment;
+                mtp_decode_core(ordinary_alignment, 1);
+                out.ordinary_round = std::max(out.ordinary_round, finish(ordinary_alignment));
+                continue;
+            }
             WorkspaceLayoutBuilder alignment;
             mtp_decode_core(alignment, verify);
             WorkspaceLayoutBuilder ar;
@@ -1462,9 +1573,11 @@ void validate_target_options(const execution::Parameters& parameters, DeviceCont
     }
     // Speculative rounds keep at most kMaximumSpeculativeRows rows: past eight requests a round of
     // drafts costs more than the tokens it saves (docs/performance.md, "Several requests at once").
-    if (options.speculative.backend != SpeculativeBackend::None &&
+    // MTP runs the wider rounds as ordinary rounds that keep its KV aligned; a masked drafter's
+    // context and slots serve at most that many requests.
+    if (is_masked_draft_backend(options.speculative.backend) &&
         options.max_concurrency > kMaximumSpeculativeRows) {
-        throw std::invalid_argument("a speculative backend runs at most " +
+        throw std::invalid_argument("a block drafter (DFlash2, DSpine) runs at most " +
                                     std::to_string(kMaximumSpeculativeRows) +
                                     " requests at once; max_concurrency is " +
                                     std::to_string(options.max_concurrency));
@@ -1716,7 +1829,8 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 graph_rows(impl->max_concurrency), "ordinary exact-b graph allowance");
         } else if (impl->speculative_backend == SpeculativeBackend::Mtp) {
             // Adaptive MTP captures one graph set per verification width it can select, and copy
-            // rounds one more at the ngram window for every batch size they admit.
+            // rounds one more at the ngram window, for every batch size of at most
+            // kMaximumGraphRows rows: a wider round runs ordinary and uncaptured.
             const auto family_allowance = [&](std::uint32_t verify_window) {
                 const auto profiles =
                     mtp_graph_profiles(impl->capacity, verify_window, impl->draft_window,
@@ -1751,11 +1865,12 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
                 per_batch_allowance = checked_add(
                     per_batch_allowance, family_allowance(verify_window), "MTP graph allowance");
             }
-            impl->graph_allowance_bytes = checked_mul(per_batch_allowance, impl->max_concurrency,
-                                                      "MTP exact-b graph allowance");
+            impl->graph_allowance_bytes =
+                checked_mul(per_batch_allowance, graph_rows(impl->max_concurrency),
+                            "MTP exact-b graph allowance");
             if (impl->ngram_draft_window != 0) {
                 const std::uint32_t copy_batches =
-                    impl->ngram_draft_window > 15U ? 1U : impl->max_concurrency;
+                    impl->ngram_draft_window > 15U ? 1U : graph_rows(impl->max_concurrency);
                 impl->graph_allowance_bytes =
                     checked_add(impl->graph_allowance_bytes,
                                 checked_mul(family_allowance(impl->ngram_draft_window),
@@ -2022,7 +2137,7 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         .mtp_attention_window       = planned_mtp_attention_window(options),
         .features                   = models::load_options(options),
         .expert_cache_bytes         = options.expert_cache_bytes,
-        .use_cuda_graph             = options.use_cuda_graph,
+        .use_cuda_graph             = options.cuda_graph_mode == CudaGraphMode::On,
         .cuda_graph_allowance_bytes = options.cuda_graph_allowance_bytes,
         .measured_graph_price       = measured_graph_price(device),
         .causal_scoring             = options.purpose == EnginePurpose::CausalScoring,

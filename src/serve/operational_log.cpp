@@ -361,6 +361,10 @@ OperationalRecord render_request_done(const RequestLogContext& context,
             << product::format_pretty_count(outcome.bad_words.dropped_tokens) << " dropped, "
             << product::format_pretty_duration(outcome.bad_words.rewind_seconds);
     }
+    if (outcome.kv_parks != 0) {
+        out << " | parked " << product::format_pretty_count(outcome.kv_parks)
+            << (outcome.kv_parks == 1 ? " time" : " times");
+    }
     return {.severity = OperationalSeverity::Info, .message = out.str()};
 }
 
@@ -640,6 +644,13 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
                       "slots {}",
                       product::format_pretty_bytes(memory.host_kv_capacity_bytes), disk,
                       file.empty() ? std::string("off") : file.string(), engine.max_concurrency);
+        if (memory.host_cache_refused_bytes != 0) {
+            logger_->warn("context cache | the host refused to pin {} of the host images' budget, "
+                          "which keeps {}: Windows and WSL2 charge page-locked memory, experts "
+                          "in host memory included, to the GPU's shared memory segment",
+                          product::format_pretty_bytes(memory.host_cache_refused_bytes),
+                          product::format_pretty_bytes(memory.host_kv_capacity_bytes));
+        }
     } else if (cache.enabled) {
         // Report what was actually pinned, not what was requested: on Windows the host KV cache
         // is clamped against free VRAM at startup (program_impl.h), and can land at zero while

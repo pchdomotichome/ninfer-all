@@ -9,6 +9,7 @@
 #include "product/logging/startup_log.h"
 #include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
+#include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
@@ -68,6 +69,7 @@ struct Options {
     bool tensor_parallel = false;
     std::vector<double> tensor_split;
     ninfer::TensorAttention tensor_attention = ninfer::TensorAttention::Heads;
+    ninfer::ExpertPlacement expert_placement = ninfer::ExpertPlacement::Contiguous;
     ninfer::TensorParallelTransport tensor_parallel_transport =
         ninfer::TensorParallelTransport::Auto;
     ninfer::TensorParallelPartials tensor_parallel_prompt_partials =
@@ -79,6 +81,7 @@ struct Options {
     ninfer::NgramTableOptions ngram_table;
     std::optional<std::uint32_t> kv_resident;
     ninfer::LoopKvCache loop_kv = ninfer::LoopKvCache::PerPass; // Inkling 2: --loop-kv
+    ninfer::LoopDepthOptions loop_depth; // --loop-adapter, --loop-passes, --loop-cd-*
 #if defined(NINFER_SM8X_COMPAT)
     // FP8 E4M3 KV attention has no SM86 implementation, so the upstream default would fail at
     // engine construction on this fork. INT8 group-64 is the qualified quantized profile here.
@@ -124,6 +127,7 @@ std::string usage_text() {
            "       [--context N] [--stride N | --disjoint] [--device N | --devices A,B,...]\n"
            "       [--tensor-parallel] [--tensor-split A,B,...]\n"
            "       [--tensor-attention heads|positions] [--invariant-attention]\n"
+           "       [--expert-placement contiguous|hot]\n"
            "       [--tensor-parallel-transport auto|host|peer-read|peer-write]\n"
            "       [--tensor-parallel-prompt-partials fp32|bf16|int8]\n"
            "       [--expert-residency device|host|disk] [--expert-cache-mib N|auto]\n"
@@ -136,6 +140,8 @@ std::string usage_text() {
            "       [--iq1m-experts matrix|vector]\n"
            "       [--kv-resident N|all|auto]   (Qwen3.8-Flash-Next)\n"
            "       [--loop-kv per-pass|last-full|last-all]   (Inkling 2; lossy past per-pass)\n"
+           "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
+           "       [--loop-cd-ref prev|first]   (LoopCD-Hidden scores every token)\n"
            "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8] "
            "[--output "
            "<directory>]\n"
@@ -291,6 +297,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
         } else if (option == "--tensor-attention") {
             out.tensor_attention =
                 ninfer::product::parse_tensor_attention(value("--tensor-attention"));
+        } else if (option == "--expert-placement") {
+            out.expert_placement =
+                ninfer::product::parse_expert_placement(value("--expert-placement"));
         } else if (option == "--tensor-parallel-transport") {
             out.tensor_parallel_transport = ninfer::product::parse_tensor_parallel_transport(
                 value("--tensor-parallel-transport"));
@@ -328,6 +337,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                        option, out.kv_resident, [&] { return value(option.data()); })) {
         } else if (ninfer::product::parse_loop_kv_option(
                        option, out.loop_kv, [&] { return value(option.data()); })) {
+        } else if (ninfer::product::parse_loop_depth_option(
+                       option, out.loop_depth, [&] { return value(option.data()); })) {
         } else if (ninfer::product::switch_option(option, "rope-yarn",
                                                    [&](bool on) { out.rope_yarn = on; })) {
         } else if (option == "--rope-yarn-factor") {
@@ -376,6 +387,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     }
     ninfer::product::check_tensor_split(out.tensor_split, out.devices.size(), out.tensor_parallel);
     ninfer::product::check_tensor_attention(out.tensor_attention, out.tensor_parallel);
+    ninfer::product::check_expert_placement(out.expert_placement, out.tensor_parallel);
     ninfer::product::check_tensor_parallel_transport(out.tensor_parallel_transport,
                                                      out.tensor_parallel);
     ninfer::product::check_tensor_parallel_partials(out.tensor_parallel_prompt_partials,
@@ -502,6 +514,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.tensor_parallel               = options.tensor_parallel;
     engine_options.tensor_split                  = options.tensor_split;
     engine_options.tensor_attention              = options.tensor_attention;
+    engine_options.expert_placement              = options.expert_placement;
     engine_options.tensor_parallel_transport     = options.tensor_parallel_transport;
     engine_options.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     engine_options.invariant_attention           = options.invariant_attention;
@@ -517,6 +530,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.kv_cache         = options.kv;
     engine_options.kv_cache_automatic = !options.kv_explicit;
     engine_options.loop_kv          = options.loop_kv;
+    engine_options.loop_depth       = options.loop_depth;
     engine_options.lm_head_q4       = options.lm_head_q4;
     engine_options.lm_head_q6       = options.lm_head_q6;
     engine_options.embedding_q4     = options.embedding_q4;
@@ -723,7 +737,14 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
           {"prefill_chunk_tokens", 1024},
           {"score_tile_tokens", 1024},
           {"kv_dtype", kv_name(kv)},
-          {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)}}},
+          {"loop_kv", ninfer::product::loop_kv_name(options.loop_kv)},
+          {"loop_adapter", options.loop_depth.adapter.empty()
+                               ? nlohmann::json(nullptr)
+                               : nlohmann::json(options.loop_depth.adapter.string())},
+          {"loop_passes", options.loop_depth.passes},
+          {"loop_cd_omega", options.loop_depth.cd_omega ? nlohmann::json(*options.loop_depth.cd_omega)
+                                                         : nlohmann::json("auto")},
+          {"loop_cd_ref", ninfer::product::loop_cd_reference_name(options.loop_depth.cd_reference)}}},
         {"timing",
          {{"load_seconds", load.load_seconds},
           {"read_and_tokenize_seconds", preflight_seconds},
@@ -796,6 +817,11 @@ int main(int argc, char** argv) {
         // OWNER/REPO[:FILE] names an artifact on the Hugging Face Hub, fetched into its cache.
         options.artifact = ninfer::product::hub::resolve_artifact(
             options.artifact.string(), [&](const std::string& line) { logger->info("{}", line); });
+        if (!options.loop_depth.adapter.empty()) {
+            options.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                options.loop_depth.adapter.string(),
+                [&](const std::string& line) { logger->info("{}", line); });
+        }
         return run(options, logger, startup_log, logging.terminal_progress());
     } catch (const std::exception& error) {
         logging.terminal_progress()->clear();

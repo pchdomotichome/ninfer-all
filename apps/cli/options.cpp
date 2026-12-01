@@ -1,6 +1,7 @@
 #include "options.h"
 #include "product/hub/hub.h"
 #include "product/kv_resident_options.h"
+#include "product/loop_depth_options.h"
 #include "product/loop_kv_options.h"
 #include "product/launch_config/launch_config.h"
 #include "product/option_layers.h"
@@ -221,6 +222,7 @@ std::string usage_text(const char* argv0) {
            "  --tensor-split A,B,...        relative share of each --devices entry (default:\n"
            "                                by each card's measured bandwidth and free memory)\n" +
            std::string(ninfer::product::kTensorAttentionHelp) +
+           std::string(ninfer::product::kExpertPlacementHelp) +
            std::string(ninfer::product::kTensorParallelTransportHelp) +
            std::string(ninfer::product::kTensorParallelPartialsHelp) +
            std::string(ninfer::product::kInvariantAttentionHelp) +
@@ -235,6 +237,8 @@ std::string usage_text(const char* argv0) {
            std::string(ninfer::product::kHybridExpertHelp) +
            std::string(ninfer::product::kNgramTableHelp) +
            "  --no-cuda-graph               decode without CUDA Graphs\n"
+           "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
+           "                                Windows and WSL2, which decode eagerly by default\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                a request runs, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -255,6 +259,7 @@ std::string usage_text(const char* argv0) {
            "                                fp16: Flash-Next, Gemma 4 and Flint; mxfp8:\n"
            "                                Inkling 2 (its default)\n" +
            std::string(product::kKvResidentHelp) + std::string(product::kLoopKvHelp) +
+           std::string(product::kLoopDepthHelp) +
            "\n"
            "SPECULATIVE DECODING\n"
            "  --spec none|mtp|dflash|dflash2|dspark|dspine\n"
@@ -509,6 +514,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
             options.tensor_split = ninfer::product::parse_tensor_split(value(arg));
         } else if (arg == "--tensor-attention") {
             options.tensor_attention = ninfer::product::parse_tensor_attention(value(arg));
+        } else if (arg == "--expert-placement") {
+            options.expert_placement = ninfer::product::parse_expert_placement(value(arg));
         } else if (arg == "--tensor-parallel-transport") {
             options.tensor_parallel_transport =
                 ninfer::product::parse_tensor_parallel_transport(value(arg));
@@ -553,6 +560,8 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                      [&] { return value(arg); })) {
         } else if (product::parse_loop_kv_option(arg, options.loop_kv,
                                                  [&] { return value(arg); })) {
+        } else if (product::parse_loop_depth_option(arg, options.loop_depth,
+                                                    [&] { return value(arg); })) {
         } else if (arg == "--kv-dtype") {
             options.kv_cache   = parse_kv_cache(value(arg));
             kv_dtype_explicit  = true;
@@ -699,7 +708,10 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 throw std::invalid_argument("--vision-max-merged must be in [64, 16384]");
             }
         } else if (product::switch_option(arg, "cuda-graph",
-                                          [&](bool on) { options.use_cuda_graph = on; })) {
+                                          [&](bool on) {
+                                              options.cuda_graph_mode =
+                                                  on ? CudaGraphMode::On : CudaGraphMode::Off;
+                                          })) {
         } else if (arg == "--gpu-clock-floor") {
             options.gpu_clock_floor_mhz = parse_u32(value(arg), "gpu-clock-floor");
             if (options.gpu_clock_floor_mhz == 0 || options.gpu_clock_floor_mhz > 5000) {
@@ -792,6 +804,7 @@ Options parse_arguments(const std::vector<std::string>& arguments,
     ninfer::product::check_tensor_split(options.tensor_split, options.devices.size(),
                                         options.tensor_parallel);
     ninfer::product::check_tensor_attention(options.tensor_attention, options.tensor_parallel);
+    ninfer::product::check_expert_placement(options.expert_placement, options.tensor_parallel);
     ninfer::product::check_tensor_parallel_transport(options.tensor_parallel_transport,
                                                      options.tensor_parallel);
     ninfer::product::check_tensor_parallel_partials(options.tensor_parallel_prompt_partials,

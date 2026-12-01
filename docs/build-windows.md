@@ -100,7 +100,11 @@ budget, about half the RAM) less 4 GiB, and the automatic host tier of the conte
 is left of it; experts past that are read from the artifact's files. `--expert-host-mib N` replaces
 that budget: the block pins up to `N` MiB until the host refuses a part, and a later startup pin
 may then fail. Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend
-on the memory WSL2 is given, and without it they pin until the host refuses a part. Every Windows build offers `--wddm-evictable-budget`, which sizes the KV cache against
+on the memory WSL2 is given, and without it they pin until the host refuses a part, then give up
+to 4 GiB of it back. The host images of Inkling 2, Flint and DeepSeek-V4.1 pin their budget
+(`--host-cache-mib`, 8 GiB by default) at startup in parts of 1 GiB: a part the host refuses gives
+the part before it back, the images keep the rest, and the startup log warns how much the host
+refused. Every Windows build offers `--wddm-evictable-budget`, which sizes the KV cache against
 the card's memory less the weights and a 512 MiB desktop floor instead of what is free at startup,
 and commits the device arenas at startup. Another process that later takes memory makes WDDM page
 some of this process's memory out, which slows generation until it comes back. WDDM may queue a
@@ -116,10 +120,15 @@ expert block is registered as mapped, and kernels read it at the device address 
 registered part: under WDDM that address may differ from the host's, and an RTX 4090 D faulted
 reading the host address. Native Qwen
 MoE, Gemma MoE, Flint, DeepSeek-V4.1-Flash and Inkling 2 with host or disk experts deliver the
-missing experts while a replayed graph waits for them on the device; on Windows and under WSL2
-their delivery runs every copy of a call and of the work after it (layer banks, promotions, the
-cache's rounds) as the same kernel, reading the pinned block at its device addresses, and they keep
-their CUDA Graphs (`NINFER_MISS_COPY_KERNEL` forces either copy here too). A decode or verification
+missing experts while a replayed graph waits for them on the device, and on Windows such graphs
+hung (below), so on Windows and under WSL2 these placements decode without CUDA Graphs unless
+`--cuda-graph` asks for them: only the host waits for the delivery, which copies with the copy
+engine (`NINFER_MISS_COPY_KERNEL=1` forces the kernel), and Gemma MoE, Flint, DeepSeek-V4.1-Flash
+and Inkling 2 keep 64 MiB free for kernel loading instead of their 320 MiB graph reserve. With
+`--cuda-graph` their delivery runs every copy of a call and of the work after it (layer banks,
+promotions, the cache's rounds) as the same kernel, reading the pinned block at its device addresses
+(`NINFER_MISS_COPY_KERNEL` forces either copy here too). What graphs gain over eager decode there
+has not been measured. A decode or verification
 call's launch is a grid of 32 blocks at the device's greatest stream priority; a prompt chunk's
 copies (its layer banks) run on an eighth of the device's multiprocessors, at least 4 blocks, so
 the chunk's kernels keep the rest. Forced on Linux with Inkling 2 Mini GSQ-RCO IQ2_S, host experts
@@ -142,7 +151,13 @@ now run on 16 blocks there. This repository has no Windows or WSL2 host:
 only the kernel under WDDM, where a contributor ran the second on an RTX 4090 D, and Edge0-145B
 with host experts served there with CUDA Graphs. Inkling 2 ran under Windows 11 in a
 [field report](performance/field-reports.md#rtx-3070-ti-windows-11) with eager passes, before its
-delivery copied with the kernel; the five families' kernel copies have not run on Windows or WSL2.
+delivery copied with the kernel. With the kernel's copies, Windows 11 users reported Inkling 2
+with host experts serving with CUDA Graphs on two RTX 5060 Ti, and the stall watch ending the
+first graph replays of Inkling 2 (`ninfer_bench`, host experts, an RTX 5070) and the CUDA Graphs'
+warm-up of DeepSeek-V4.1-Flash (disk experts, DSpark, an RTX 5070 Ti) (#444, #357), which is why
+those placements decode eagerly there by default. The [stall message](cli.md#device-stall-watch)
+names the step of each delivery's request and how it copies, and the Engine-ready log the driver
+model and Windows' hardware-accelerated GPU scheduling.
 A process started
 by a low-priority parent (a Task Scheduler task at its default priority, a service, some IDE
 terminals) inherits I/O priority Low, and Windows throttles its reads; the Engine raises such a

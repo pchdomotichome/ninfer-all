@@ -581,7 +581,10 @@ private:
 };
 
 struct PromptSummary {
-    bool starts_in_reasoning    = false;
+    bool starts_in_reasoning = false;
+    // The chat prompt leaves reasoning to the model, which opens it itself: Inkling 2's thinking
+    // blocks, Flint's <think> and Gemma 4's thought channel while the template has thinking on.
+    bool model_opens_reasoning  = false;
     std::uint32_t prompt_tokens = 0;
     bool has_media              = false;
 };
@@ -738,6 +741,9 @@ struct GenerationResult {
     NgramArchiveStats ngram_archive;
     ThinkingBudgetStats thinking;
     BadWordsStats bad_words;
+    // Times the request was parked because the Device KV pool could not extend its lease: its
+    // sequence ended and it queued again where it stood.
+    std::uint32_t kv_parks = 0;
     // Engine::submit_branches: one record per branch, in order; empty for every other request.
     std::vector<BranchResult> branches;
 };

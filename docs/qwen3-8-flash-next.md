@@ -35,7 +35,7 @@ The published conversions store the models without the table, which is published
 | [Unsloth UD-IQ2_XS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ2_XS-NInfer-v3) | 47.43 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 | [Unsloth UD-IQ3_XXS](https://huggingface.co/WaveCut/Qwen3.8-Flash-Next-UD-IQ3_XXS-NInfer-v3) | 54.66 GiB | Unsloth Dynamic v3.1, Vision, shared-Q8_0 MTP and the DFlash2 drafter |
 
-The model runs with up to eight concurrent requests, a context cache of prompt prefixes, structured
+The model runs with up to 64 concurrent requests, a context cache of prompt prefixes, structured
 output, images and video through its Vision tower (`--vision`, from an artifact converted with the
 tower), and MTP speculative decoding (`--spec mtp`). The three published NInfer models above now
 include Unsloth's shared-Q8_0 MTP block. The upstream GSQ-RCO GGUF sources omit it, so new
@@ -370,7 +370,7 @@ of Windows' memory however much WSL2 is given, so 48 GB of experts on a 64 GB Wi
 pin whole ([#358](https://github.com/iamwavecut/ninfer-all/issues/358)). `--expert-host-mib N` pins
 at most `N` MiB and replaces the segment estimate; the available memory and the host's first refusal
 still end the block. The block registers in parts of about 1 GiB, and a part the host refuses ends
-it. When it holds every expert, the run is the host run above. Otherwise the experts run as disk
+it and gives up to 4 GiB of the parts before it back for what startup pins later. When it holds every expert, the run is the host run above. Otherwise the experts run as disk
 experts do, through the device expert cache: each is copied from its pinned bytes where the block
 holds it and read from the artifact's files where it does not, and the startup line names both
 amounts and what ended the block. The results equal the host and disk runs; host-only options
@@ -695,7 +695,7 @@ in `fp8`, 9.6 KiB in `rk8v4`, 9.4 KiB in `k8v4`, 6.8 KiB in `nvfp4`, 6.6 KiB in 
 rotated basis the cache stores them in. What the quantized formats cost in quality has not been
 measured on this model yet.
 
-`--max-concurrency N` (one to eight) runs that many requests at once, each on its own sequence with
+`--max-concurrency N` (one to 64) runs that many requests at once, each on its own sequence with
 its own KV and recurrent state, so every sequence costs device memory (the KV of `--max-context`
 positions, 24 KiB a position in BF16 and less in a quantized `--kv-dtype`, plus 74 MiB of recurrent
 state and 74 MiB for the snapshot of it that the context cache and branched reads take, allocated
@@ -703,8 +703,9 @@ at startup). Requests are admitted
 in arrival order. Prompts prefill a step at a time, each step from the prompt with the fewest tokens
 left, so a short or cached request is not held behind a long prompt for its whole prefill (a prompt
 passed over eight times goes next, and a prompt with media, once begun, finishes first). A step is
-one chunk, or with host or disk experts on one GPU a span of up to eight chunks of the prompt
-(sixteen under `--max-concurrency 1`, where no other prompt waits behind a step), media
+one chunk, or on one GPU a span of up to eight chunks of the prompt (with host or disk experts
+sixteen under `--max-concurrency 1`, where no other prompt waits behind a step; with device
+experts eight, four or two, as the memory left at startup holds), media
 or not (see [Execution](#execution)); while other requests decode, a span is two chunks at most,
 since they wait for the whole step. Before a step, while requests are decoding, they run
 `--decode-rounds-per-prefill` rounds (by default the chunk size over 64, 16 at the default chunk)
@@ -723,11 +724,12 @@ and 11.5% faster without drafts (BF16 KV). A speculative round counts as the tok
 its requests fed on average, so drafting streams get as many tokens per chunk as plain ones and
 hold a prompt back no longer.
 
-With host or disk experts on one GPU, a step of a prompt without media or branched reads also
-takes the next chunks of the other such prompts that are prefilling, in the same order, while they
-fit the span: their chunks reach each layer together, so the layer's uncached experts cross the
-bus once for all of them. A step that does not end its prompt takes whole chunks, so each prompt
-runs the chunks it would run alone and computes the same bits. A prompt that would resume from a
+On one GPU, a step of a prompt without media or branched reads also takes the next chunks of the
+other such prompts that are prefilling, in the same order, while they fit the span: their chunks
+reach each layer together, so the layer's uncached experts cross the bus once for all of them, and
+with device experts the chunks wider than eight tokens run in one expert call, which reads each
+routed expert's weights once for all of them. A step that does not end its prompt takes whole
+chunks, so each prompt runs the chunks it would run alone and computes the same bits. A prompt that would resume from a
 prefix another prompt of the step is about to keep waits for it, and a step that passes a shared
 prefix (below) runs alone. On the RTX 3090 above (host
 experts), eight requests got their last first token after 6.2-6.7 s instead of 19.3-20.9 s
@@ -1054,6 +1056,15 @@ not.
   memory the device has free at startup: in a prompt past eight chunks each layer's uncached experts
   then cross the bus half as often ([Expert placements](#expert-placements)). Weighted expert
   outputs are summed in fixed point, so the result does not depend on the order experts finish in.
+- With device experts on one GPU, prompts run in the same spans: each layer runs its attention over
+  every chunk of the span, then one expert call over the device banks for each run of the span's
+  chunks wider than eight tokens (a chunk of up to eight tokens runs alone, in the decode form).
+  Every row's products and fixed-point sums are those of its chunk alone, so a span computes the
+  bits its chunks would one by one; several prompts' chunks then read each routed expert's weights
+  once. The span and its call's workspace take memory of their own (1.6 GiB for eight 1,024-token
+  chunks on the IQ1_M Coder): at startup, once the caches and the drafter are in, the span is the
+  widest of eight, four and two chunks whose planes and workspace fit the memory then free less
+  1 GiB or a quarter of it, and with none, every prompt step is one chunk.
 - A prompt chunk whose rows produce no logits (each chunk before the prompt's last, and a scoring
   call's chunks before its first scored position) runs the last layer, a sparse attention layer,
   only up to its key/value and indexer-key appends. In a span, the last layer's expert calls run

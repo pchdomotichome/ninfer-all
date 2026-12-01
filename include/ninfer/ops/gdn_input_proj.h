@@ -4,6 +4,7 @@
 
 #include "core/weight.h"
 #include "core/arena.h"
+#include "core/graph_branch.h"
 #include "core/tensor.h"
 #include "ninfer/ops/linear_policy.h"
 #include "ninfer/ops/weight_input.h"
@@ -325,28 +326,64 @@ void gdn_input_proj_conv_record(const Tensor& x, const Weight& query_key_value_z
 [[nodiscard]] std::size_t gdn_input_proj_workspace_capacity_bytes(
     const PartProjectionWeights& weights, std::int32_t min_tokens, std::int32_t max_tokens);
 
+// `vector_input`, when given, is x's GGUF q8_1 vector activation in the form ops::gguf_vector_input
+// names for every part (gdn_norm_gating_proj writes it): GGUF parts that read it take it instead
+// of quantizing x. `z_branch`, when given, is where the z rows' GGUF vector products that read
+// `vector_input` run on a capturing stream (a GraphBranch forked from the projection's start, after
+// the q/k/value products, so the convolution does not wait for them); the caller joins it before
+// it reads z and keeps `vector_input` unchanged until then.
 void gdn_input_proj(const Tensor& x, const PartProjectionWeights& weights, Tensor& qkv, Tensor& z,
-                    WorkspaceArena& workspace, cudaStream_t stream);
+                    WorkspaceArena& workspace, cudaStream_t stream,
+                    const void* vector_input = nullptr, GraphBranch* z_branch = nullptr);
 
 [[nodiscard]] std::size_t gdn_input_proj_conv_snapshot_workspace_capacity_bytes(
     const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
     std::int32_t max_width);
 
+// `vector_input`, as for gdn_input_proj: x's q8_1 vector activation over its batch * width
+// columns in order, which the GGUF parts that read it take instead of quantizing x; `z_branch` as
+// for gdn_input_proj.
 void gdn_input_proj_conv_snapshot(const Tensor& x, const PartProjectionWeights& weights,
                                   const Tensor& conv_weight, Tensor& conv_states,
                                   const Tensor& valid_columns, const Tensor& initial_state_slots,
                                   const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
                                   Tensor& value, Tensor& z, WorkspaceArena& ws,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream, const void* vector_input = nullptr,
+                                  GraphBranch* z_branch = nullptr);
 
 [[nodiscard]] std::size_t gdn_input_proj_conv_record_workspace_capacity_bytes(
     const PartProjectionWeights& weights, std::int32_t batch_size, std::int32_t min_width,
     std::int32_t max_width);
 
+// `vector_input` and `z_branch` as for gdn_input_proj_conv_snapshot.
 void gdn_input_proj_conv_record(const Tensor& x, const PartProjectionWeights& weights,
                                 const Tensor& conv_weight, const Tensor& conv_states,
                                 const Tensor& valid_columns, const Tensor& initial_state_slots,
                                 Tensor& conv_record, Tensor& query, Tensor& key, Tensor& value,
-                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream);
+                                Tensor& z, WorkspaceArena& workspace, cudaStream_t stream,
+                                const void* vector_input = nullptr,
+                                GraphBranch* z_branch = nullptr);
+
+/**
+ * Projected forms: the convolution, SiLU and q/k/value split of the snapshot and record forms over
+ * a q/k/value plane the caller projected, BF16 [C,W,B] with C = query + key + value rows (whole
+ * layer or a tensor-parallel share) -- a projection the caller adjusted, such as a loop adapter's
+ * low-rank update of it. `projected` is the snapshot form's input; the record form reads
+ * `conv_record`, the history columns it then holds, and does not modify it. The oracle and every
+ * state, selector, valid-column and output contract are those of the part forms' convolution:
+ * ideal[c,t] = SiLU(sum_j weight[c,j] u[c,t-3+j]) over the row's initial window and the plane,
+ * stored once as BF16, exact zeros in invalid tails, published windows exact BF16 copies. Domain:
+ * the snapshot form's B/W rows (ops::batch_rows_admitted); the record form's B=1..8, W=2..16 and
+ * B=1, W=17..64. Inputs, outputs and state must not overlap. No workspace.
+ */
+void gdn_projected_conv_snapshot(const Tensor& projected, const Tensor& conv_weight,
+                                 Tensor& conv_states, const Tensor& valid_columns,
+                                 const Tensor& initial_state_slots,
+                                 const Tensor& snapshot_base_slots, Tensor& query, Tensor& key,
+                                 Tensor& value, cudaStream_t stream);
+void gdn_projected_conv_record(const Tensor& conv_record, const Tensor& conv_weight,
+                               const Tensor& conv_states, const Tensor& valid_columns,
+                               const Tensor& initial_state_slots, Tensor& query, Tensor& key,
+                               Tensor& value, cudaStream_t stream);
 
 } // namespace ninfer::ops

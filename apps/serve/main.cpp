@@ -264,6 +264,11 @@ int main(int argc, char** argv) {
         try {
             options.artifact_path = ninfer::product::hub::resolve_artifact(
                 options.artifact_path, [&](const std::string& line) { logger->info("{}", line); });
+            if (!options.loop_depth.adapter.empty()) {
+                options.loop_depth.adapter = ninfer::product::hub::resolve_artifact(
+                    options.loop_depth.adapter.string(),
+                    [&](const std::string& line) { logger->info("{}", line); });
+            }
         } catch (const std::exception& exception) {
             logger->error("{}", exception.what());
             return 1;
@@ -413,7 +418,9 @@ int main(int argc, char** argv) {
                 .models_max  = options.models_max,
                 .autoload    = options.models_autoload,
                 .sleep_idle  = std::chrono::seconds(options.sleep_idle_seconds),
-                .unload_idle = std::chrono::seconds(options.unload_idle_seconds)},
+                .unload_idle  = std::chrono::seconds(options.unload_idle_seconds),
+                .switch_after = std::chrono::seconds(options.models_switch_seconds),
+                .hold_min     = std::chrono::seconds(options.models_hold_seconds)},
             [&](const ninfer::serve::ModelDefinition& definition)
                 -> std::unique_ptr<ninfer::serve::ModelService> {
                 if (first) {
