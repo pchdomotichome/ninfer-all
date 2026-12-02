@@ -164,13 +164,29 @@ EngineOptions with_family_attention(EngineOptions options) {
     // Inkling 2 runs its release's passes; LoopCD-Hidden may guide its last.
     if (inkling2 && (options.loop_depth.passes != 0 || !options.loop_depth.adapter.empty())) {
         throw std::invalid_argument("--loop-adapter and --loop-passes apply to Qwen3_5ForCausalLM "
-                                    "artifacts; Inkling 2 runs its core three times");
+                                    "and Qwen4ExpForCausalLM artifacts; Inkling 2 runs its core "
+                                    "three times");
     }
     if (!options.loop_depth.defaulted() && !inkling2 &&
-        own_family_artifact(options.artifact_path)) {
-        throw std::invalid_argument("--loop-adapter, --loop-passes, --loop-cd-omega and "
-                                    "--loop-cd-ref apply to Qwen3_5ForCausalLM artifacts with a "
+        own_family_artifact(options.artifact_path) &&
+        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        throw std::invalid_argument("--loop-adapter, --loop-passes, --loop-cd-mode, "
+                                    "--loop-cd-omega and --loop-cd-ref apply to "
+                                    "Qwen3_5ForCausalLM and Qwen4ExpForCausalLM artifacts with a "
                                     "loop adapter, the LoopCD flags also to Inkling2ForCausalLM");
+    }
+    // LoopCD-Logits runs the coda and head a second time a token: Inkling 2 implements it; a
+    // Qwen3.5-core loop adapter takes LoopCD-Hidden (docs/looped-qwen.md#loopcd-logits).
+    if (options.loop_depth.cd_mode != LoopCdMode::Hidden) {
+        if (!inkling2) {
+            throw std::invalid_argument("--loop-cd-mode logits and adaptive apply to "
+                                        "Inkling2ForCausalLM artifacts; a loop adapter takes "
+                                        "LoopCD-Hidden");
+        }
+        if (!options.loop_depth.cd_omega) {
+            throw std::invalid_argument("--loop-cd-mode logits and adaptive take their weight "
+                                        "from --loop-cd-omega");
+        }
     }
     if ((options.tensor_attention != TensorAttention::Heads || options.invariant_attention) &&
         own_family_artifact(options.artifact_path)) {

@@ -1,8 +1,8 @@
 #pragma once
 
-// --loop-adapter, --loop-passes, --loop-cd-omega and --loop-cd-ref, which ninfer, ninfer-serve
-// and ninfer-perplexity share: the loop adapter a Qwen3.5-core model runs and how, and
-// LoopCD-Hidden on Inkling 2's looped core (LoopDepthOptions).
+// --loop-adapter, --loop-passes, --loop-cd-mode, --loop-cd-omega and --loop-cd-ref, which ninfer,
+// ninfer-serve and ninfer-perplexity share: the loop adapter a Qwen3.5-core or Qwen3.8-Flash-Next
+// model runs and how, and LoopCD on Inkling 2's looped core (LoopDepthOptions).
 
 #include "ninfer/model_enums.h"
 
@@ -23,16 +23,24 @@ inline constexpr const char* kLoopDepthHelp =
     "                                replace the artifact's own\n"
     "  --loop-passes N               A model with a loop adapter (docs/looped-qwen.md):\n"
     "                                passes over its core layers (default: the\n"
-    "                                adapter's, 3 for Looped Qwen3.8-27B; 1 runs\n"
-    "                                the base model)\n"
-    "  --loop-cd-omega X|auto        LoopCD-Hidden weight on the last pass (auto:\n"
-    "                                the artifact's, 0.15, with three or more\n"
-    "                                passes; 0 turns it off). A request with\n"
-    "                                thinking off runs without it. Inkling 2:\n"
-    "                                off unless given, for every request\n"
-    "  --loop-cd-ref prev|first      LoopCD-Hidden reference: the pass before the\n"
-    "                                last (default; Inkling 2: the first pass)\n"
-    "                                or the first pass\n";
+    "                                adapter's, 3 for Looped Qwen3.8-27B, 2 for\n"
+    "                                Looped Flash-Next; 1 runs the base model)\n"
+    "  --loop-cd-mode hidden|logits|adaptive\n"
+    "                                LoopCD's form: hidden extrapolates the last\n"
+    "                                pass's state (default); logits runs the\n"
+    "                                coda and head again from the reference\n"
+    "                                pass and extrapolates the logits; adaptive\n"
+    "                                scales that weight by the top-2 margin\n"
+    "                                (Inkling 2 only)\n"
+    "  --loop-cd-omega X|auto        LoopCD weight, adaptive's largest (auto: the\n"
+    "                                artifact's with three or more passes, 0.15\n"
+    "                                for Looped Qwen3.8-27B; 0 turns it off).\n"
+    "                                A request with thinking off runs without\n"
+    "                                it. Inkling 2: off unless given, for every\n"
+    "                                request\n"
+    "  --loop-cd-ref prev|first      LoopCD reference: the pass before the last\n"
+    "                                (default; Inkling 2: the first pass) or the\n"
+    "                                first pass\n";
 
 [[nodiscard]] inline const char* loop_cd_reference_name(LoopCdReference reference) {
     switch (reference) {
@@ -41,6 +49,15 @@ inline constexpr const char* kLoopDepthHelp =
     case LoopCdReference::First: return "first";
     }
     return "artifact";
+}
+
+[[nodiscard]] inline const char* loop_cd_mode_name(LoopCdMode mode) {
+    switch (mode) {
+    case LoopCdMode::Hidden: return "hidden";
+    case LoopCdMode::Logits: return "logits";
+    case LoopCdMode::Adaptive: return "adaptive";
+    }
+    return "hidden";
 }
 
 // Applies `option` when it is one of the loop flags, taking its argument from `value()`; false
@@ -78,6 +95,19 @@ bool parse_loop_depth_option(std::string_view option, LoopDepthOptions& out, Val
             throw std::invalid_argument("--loop-cd-omega must be a finite number or auto");
         }
         out.cd_omega = omega;
+        return true;
+    }
+    if (option == "--loop-cd-mode") {
+        const std::string_view text(value());
+        if (text == "hidden") {
+            out.cd_mode = LoopCdMode::Hidden;
+        } else if (text == "logits") {
+            out.cd_mode = LoopCdMode::Logits;
+        } else if (text == "adaptive") {
+            out.cd_mode = LoopCdMode::Adaptive;
+        } else {
+            throw std::invalid_argument("--loop-cd-mode must be hidden, logits or adaptive");
+        }
         return true;
     }
     if (option == "--loop-cd-ref") {

@@ -20,7 +20,8 @@ tokenization, the chat template, output parsing and the serving protocols.
   core (layers 6-17) three times with the same weights, then the coda (layers 18-23). Every visit
   has its own keys, values and convolution history (`--loop-kv` shares the core's keys and values
   between its passes, [shared loop KV](#shared-loop-kv); `--loop-cd-omega` guides the last pass,
-  [LoopCD-Hidden](#loopcd-hidden)). Attention has no rotation: 24 query heads over
+  [LoopCD-Hidden](#loopcd-hidden), or with `--loop-cd-mode` the logits against a second run of the
+  coda, [LoopCD-Logits](#loopcd-logits)). Attention has no rotation: 24 query heads over
   8 key/value heads of width 128, a 16-wide relative feature per query head that scores a learned
   table of 1,024 distances, a sink logit per query and head, Q and K clipped to an L2 norm, V
   RMS-normed, causal 4-tap convolutions over K, V and both residual updates (dynamic per-head taps
@@ -54,8 +55,12 @@ tokenization, the chat template, output parsing and the serving protocols.
   kernel stages its tiles through `cp.async` where the card's
   [device profile](device-profiles.md#what-is-calibrated) takes it: a 20,430-token prompt
   prefilled at 3.07-3.08k instead of 2.96-2.97k tokens/s on an RTX 3090, 4.61-4.62k instead of
-  4.31-4.33k on an RTX PRO 4500 Blackwell and 6.81-6.82k instead of 6.43k on an RTX 4090. A GGUF's
-  BF16 matrices keep their words: UD-Q8_K_XL stores
+  4.31-4.33k on an RTX PRO 4500 Blackwell and 6.81-6.82k instead of 6.43k on an RTX 4090. On a
+  card that runs the 120a code, that kernel takes NVFP4 activations on the FP4 tensor cores
+  ([NVFP4 activations](gguf.md#products)): on an RTX 5090, UD-IQ4_XS prefilled a 12K-token prompt
+  at 11.3k instead of 9.96-9.97k tokens/s with the same 32 greedy tokens, and scores a mean NLL of
+  1.860303 instead of `q8_1`'s 1.858679 over the first 40,000 bytes of WikiText (`--kv-dtype
+  bf16`, 9,718 tokens); `--nvfp4-w4a8-int` keeps `q8_1`. A GGUF's BF16 matrices keep their words: UD-Q8_K_XL stores
   attention, the token table, the head and layers 20-23's expert banks in BF16. Every value of
   those banks is an MXFP8 value, so the converter stores them as `mxfp8` rows (E4M3 codes, one
   E8M0 scale per 32 values), the same values in 33/64 of the bytes. A model whose attention
@@ -126,7 +131,9 @@ tokenization, the chat template, output parsing and the serving protocols.
   multiprocessor (at most 512, each at least 64 keys), the same split for every row of every call;
   a verification call's rows of one sequence go up to four to a block, two to each set of four
   warps, which read each key tile once for them, and each row reads the tiles of its own split.
-  Every product and sum the kernel rounds is an explicit operation, so the compiler cannot fuse a
+  A sliding-window visit's decode and verification rows run on the same kernel, one row a block,
+  and split the window into as many parts as fill one wave of the GPU with one row's blocks, at
+  most 12 (10 on an RTX 3060), the same for every row of every call. Every product and sum the kernel rounds is an explicit operation, so the compiler cannot fuse a
   block's second row differently from a decode row: a verification row computes the bits a decode
   step computes. Volta, whose tensor-core products are emulated, keeps the SIMT kernels for decode
   rows (about 32 blocks a multiprocessor) and for the near field of prompt chunks. On an RTX 3090 a
@@ -483,6 +490,64 @@ the second and 2.06 at omega 2, against 2.41 without LoopCD. Over the first 40,0
 the second; LoopCD targets reasoning, which this does not score. Divided over two RTX 3090s
 (`--tensor-parallel`) it gives the same answer with DSpark and without.
 
+### LoopCD-Logits
+
+`--loop-cd-mode logits` guides the logits instead, by LoopCD-Logits
+([arXiv:2610.02185](https://arxiv.org/abs/2610.02185), Eq. 3): the coda and the head run a second
+time from the reference pass's state at the end of layer 17 (the first pass, or with `--loop-cd-ref
+prev` the second), and each logit `z` a request can sample becomes `z + omega (z - z_ref)`, computed
+in FP32 from the softcapped logits and rounded to BF16 once. `--loop-cd-mode adaptive` (Eq. 4)
+weighs each position by `omega (1 - (p1 - p2))`, with `p1` and `p2` the two largest probabilities of
+`softmax(z)`, so a confident position keeps its logits. `--loop-cd-omega` gives the weight, in
+`adaptive` its largest, and both modes need it. As LoopCD-Hidden, the option is off unless given,
+applies to every request alike, enters the context cache's identity and makes the engine warn; it
+guides reasoning and control tokens too, where omlx's implementation can leave thinking blocks out
+([jundot/omlx#5640](https://github.com/jundot/omlx/pull/5640)).
+
+The second coda keeps keys, values, windowed rings and convolution histories of its own: six more
+visits, layers 18-23 again, over every position of every call, prompt chunks included. `z_ref` is
+then the logits of the model with its core run once (or twice), as the paper's formula over the
+whole prefix defines it and as the other implementations with logits keep it
+([llama-modchip](https://github.com/synchopate/llama-modchip), omlx). Reading the main coda's caches
+instead would save memory but give a reference no model computes; it was not built. The own caches
+cost 12.3% more KV: 1,140,621,312 bytes against 1,015,283,712 for two sequences of 4,096 tokens, and
+543 MiB against 484 MiB in the startup's KV line at a 16,384-token context. A sequence's image holds
+them, so the context cache's tiers, the prefix cache file and slot files keep the second coda too.
+Each coda reads its weights in its own pass; one pass over both rows, which would save part of the
+cost, is not built. Every route runs it: prompt chunks and spans, decode, the verification rows of
+DSpark and DFlash2, branches, shared prompt passes, with and without CUDA Graphs, experts on the
+GPU, in host memory or on disk, tensor parallelism and `ninfer-perplexity`.
+
+| LoopCD | Prefill, tok/s | Decode, tok/s | DSpark, tok/s (tokens a round) | DFlash2, tok/s (tokens a round) | Mean NLL, 9,948 tokens |
+|---|---:|---:|---:|---:|---:|
+| off | 7.46k | 140.6 | 144.1 (2.50) | 147.8 (2.62) | 1.867165 |
+| `hidden`, omega 0.3 | 7.44k | 140.6 | 147.2 (2.55) | | 1.878865 (+0.63%) |
+| `logits`, omega 0.5 | 6.71k (-10.1%) | 120.9 (-14.0%) | 107.8 (2.11) | 134.9 (2.68) | 2.030503 (+8.75%) |
+| `adaptive`, omega 1.0 | 6.69k (-10.3%) | 120.7 (-14.2%) | 101.6 (1.98) | 112.6 (2.24) | 2.238236 (+19.87%) |
+
+UD-IQ4_XS on an RTX 4090 (450 W, PCIe 4.0 x16), MXFP8 KV, experts on the GPU, a CUDA 13.4.3 build
+for `75;80;86;89;120a`, December 1, 2026: `ninfer`, greedy, thinking off, 256 tokens after an
+instruction and the first 48,000 characters of WikiText `00.txt` (11,665 tokens), one run each; the
+NLL column `ninfer-perplexity` over the first 40,960 bytes. Without LoopCD the build gives release
+2026-12-01.4's text and NLL bit for bit. In each mode the text is the same with `--spec none`,
+DSpark and DFlash2 and without CUDA Graphs (`logits` 109.5 tok/s, `adaptive` 109.6). With a drafter
+the cost follows the drafts the guided model accepts: DSpark keeps 2.11 and 1.98 tokens a round
+against 2.50 and loses 25.2% and 29.5%, DFlash2 keeps 2.68 and 2.24 against 2.62 and loses 8.7% and
+23.8%. omlx reports 10% of the prefill and 13% of the decode for its adaptive mode on an M5 Max.
+`ninfer-perplexity` scores 12.4% slower (1,906.5 against 2,176.5 tokens a second). LoopCD targets
+reasoning, which this does not score; with llama-modchip, hksdpc255 measured 563 multiple-choice
+questions at 68.21% without LoopCD, 69.27% with LoopCD-Hidden, 71.23% with `logits` at 0.5 and
+71.58% with `adaptive` at 1.0 ([#580](https://github.com/iamwavecut/ninfer-all/issues/580)).
+
+After a 558-token prompt (128 tokens), experts in pinned host memory give the device's text in
+every mode, and `logits` costs them 11.1% of the prefill (5.51k to 4.90k tok/s) and 14.7% of the
+decode (127.0 to 108.3), against 10.4% and 14.1% with the experts on the GPU (6.15k to 5.51k, 148.6
+to 127.6). Divided over two RTX 4090s (`--tensor-parallel`) `logits` gives the same text with
+DSpark and without, prefills at 4.38k against 4.63k (-5.4%) and decodes at 102.3 against 115.0
+(-11.0%), 186.6 against 199.8 with DSpark. The split's text departs from one card's in every mode,
+as without LoopCD ([expert parallelism](#numerical-checks)); its mean NLL lies 0.05% below one
+card's without LoopCD, 0.08% with `logits` and 0.11% with `adaptive`.
+
 ## Measurements
 
 `ninfer_bench` against `llama-bench` from Unsloth's llama.cpp prebuilt
@@ -620,6 +685,29 @@ and 10.2 µs on the RTX 5090. Against an FP64 oracle both kernels' outputs have 
 MXFP8 after 114,754 keys, mostly the BF16 output's rounding). On a Tesla V100, whose tensor-core
 products are emulated, the tensor-core kernel took 1,914 µs against the SIMT kernel's 1,235
 (MXFP8) and 1,624 against 841 (F16), so Volta keeps the SIMT kernel.
+
+The window visits' splits, December 2, 2026 (CUDA 13.4.3, build `75;80;86;89;120a`): 40 calls on
+random F16 rings of 1,024 keys in one CUDA Graph, µs a call with the 16 splits before and the
+splits each card takes now:
+
+| GPU | Splits | One row | Four rows | Eight rows |
+|---|---|---:|---:|---:|
+| RTX 3060 (170 W) | 16 → 10 | 27.8 → 23.1 | 54.3 → 42.3 | 95.3 → 74.0 |
+| RTX 3090 (390 W) | 16 → 12 | 13.7 → 13.4 | 25.5 → 21.1 | 39.3 → 30.3 |
+| A40 (300 W) | 16 → 12 | 17.0 → 16.7 | 29.0 → 24.5 | 42.3 → 33.6 |
+| RTX 4090 (450 W) | 16 → 12 | 11.3 → 11.4 | 16.2 → 12.3 | 20.6 → 17.3 |
+| RTX 5090 (575 W) | 16 → 12 | 10.5 → 10.7 | 14.8 → 11.4 | 20.3 → 18.1 |
+
+`ninfer-serve` (host experts, greedy, 512 tokens after a 16,338-token prompt, two requests each) on
+the A40 decoded at 78.3 and 78.4 tok/s against 78.1 and 78.2 with `--spec none`, and at 113.7 and
+113.7 against 110.5 and 110.9 with DSpark (+2.8%); after prompts of 50-82 tokens, whose windows
+are not full, both builds' rates stayed within 0.8%. On an RTX 3060 (PCIe 4.0 x16) a build with
+these splits decoded after the same prompt at 46.2, 46.2, 45.5 and 45.6 tok/s against master's
+45.3, 45.3, 45.4 and 45.4 with `--spec none`; that build also loaded the relative bias in 16-byte
+pieces and issued the combine's loads eight splits ahead, both dropped since: at the splits each
+card takes now they changed one row's call by -1.8% (RTX 3060) to +4.8% (RTX 5090) and four or
+eight rows' by -3.3% to +4.5%. The text after the 16,338-token prompt changed with the splits'
+rounding; DSpark's equals `--spec none`'s in every run.
 
 The near field of prompt chunks on tensor cores, November 23, 2026: the CLI (`--greedy
 --max-context 131072 --max-new 4 --spec none`, MXFP8 KV, experts on the GPU, CUDA 13.4, build
@@ -1172,6 +1260,20 @@ from the file, and copies brought 47.8 GiB to the card over its 384 tokens.
   rows kept up to its second and a decode step after it give the same logits bit for bit; an image
   holds four of the eight full-attention visits' rows a position (`last-all` also 20 of the 40
   rings), and a sequence loaded from one decodes as the sequence it came from.
+- **LoopCD-Logits.** `ninfer_loop_test` qualifies the combine against an FP64 oracle of Eq. 3 and
+  4 over the 200,058 logits, a narrower sampled vocabulary, ties of the two largest, a largest
+  logit outside the vocabulary, per-lane weights with an idle lane and up to 64 columns: within one
+  BF16 rounding, a column of weight 0 unchanged, a column alone as in its call.
+  `ninfer_inkling2_loop_cd_real_test` (`NINFER_INKLING_ARTIFACT`; with `NINFER_INKLING_EXPERTS=host`
+  or `disk` its experts there and its prompts in spans; `NINFER_INKLING_DRAFTER=dspark`, `dflash2`
+  or `none` the drafter it binds, by default DSpark) takes the reference's oracle from the
+  definition: the artifact's config with one pass, whose executor runs the prelude, the core once
+  and the coda with caches of their own. Two prompt chunks, a decode step, a verification of four
+  rows kept up to its second, a decode step after it, two branches, a shared prompt pass of two
+  sequences and a decode step of both give, bit for bit, the combine of the default executor's
+  logits and the one-pass executor's, fixed (omega 0.5) and adaptive (omega 1.0); omega 0 gives
+  the default's logits, executors without CUDA Graphs and with the DSpark or DFlash2 drafter give
+  the same logits, and a sequence loaded from its image decodes as the sequence it came from.
 - **Shared prompt passes.** `ninfer_inkling2_shared_prompt_real_test` (`NINFER_INKLING_ARTIFACT`)
   runs the prompts of four sequences in one pass, one past the 1,024-position window, and again with
   one cut over two passes. A pass repeats bit for bit, and each prompt reads the same bits beside

@@ -63,7 +63,8 @@ void moe_experts_bf16(const Tensor& m, const Tensor& ids, const Tensor& weights,
  * experts, or computes some on CPU threads (gguf_expert_cpu, which reproduces the vector
  * products), gives the bits of device banks. The tables of a wide call point at device memory
  * only, and at least 256 zero bytes follow the last expert of every down bank (and of a slot pool),
- * since the matrix kernel reads a 640-value row in three 256-value steps.
+ * since the matrix kernel reads a 640-value row in three 256-value steps (in two 512-value steps
+ * with NVFP4 activations, gguf::moe_matrix_fp4).
  */
 // In a call of 9 to kGgufMoeSplitTokens tokens, an expert with at most this many pairs takes the
 // vector products. Wider calls are prompt chunks, which host experts' slot pools may group into
@@ -77,6 +78,9 @@ struct GgufExpertTable {
     const void* const* experts = nullptr; // device array of expert base pointers
     std::int64_t row_bytes     = 0;
     bool aligned16             = false; // every expert's base pointer is 16-byte aligned
+    // NVFP4 experts' matrix products may take NVFP4 activations (gguf::moe_matrix_fp4): the
+    // engine's permission, withdrawn by --nvfp4-w4a16 and --nvfp4-w4a8-int.
+    bool a4                    = false;
 };
 
 struct GgufMoeWeights {
@@ -105,8 +109,10 @@ struct GgufMoeWeights {
 // `scaled` is true when any call using the arena has a non-null expert scale table.
 [[nodiscard]] std::size_t moe_experts_gguf_workspace_bytes(std::int32_t tokens,
                                                            bool scaled = false);
+// A null `shared` leaves the shared expert out of the sum: its tables are not read (a loop
+// adapter's visit computes a shared expert with low-rank updates of its own, moe_experts_add_scaled).
 void moe_experts_gguf(const Tensor& m, const Tensor& ids, const Tensor& weights,
-                      const Tensor& shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
+                      const Tensor* shared, const GgufMoeWeights& banks, WorkspaceArena& workspace,
                       Tensor& y, cudaStream_t stream);
 
 /**
@@ -155,7 +161,7 @@ struct GgufMoeSide {
  * the pairs `ids` of a second stage lists, through `banks` (missing experts staged elsewhere);
  * finish runs every down row from the two id sets and their banks, adds external products and
  * stores y. The workspace scope stays open from begin to finish. Given a side stream, begin runs
- * the shared expert there and finish waits for it.
+ * the shared expert there and finish waits for it; a null `shared` runs no shared expert.
  */
 struct GgufMoeDecode {
     std::int32_t tokens       = 0;
@@ -173,7 +179,7 @@ struct GgufMoeDecode {
                                                      std::int32_t tokens);
 [[nodiscard]] std::size_t moe_experts_gguf_decode_workspace_bytes(std::int32_t tokens);
 [[nodiscard]] GgufMoeDecode moe_experts_gguf_decode_begin(const Tensor& m, const Tensor& ids,
-                                                          const Tensor& shared,
+                                                          const Tensor* shared,
                                                           const GgufMoeWeights& banks,
                                                           WorkspaceArena& workspace,
                                                           cudaStream_t stream,
@@ -228,6 +234,15 @@ void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStre
 [[nodiscard]] std::size_t moe_experts_gguf_shared_workspace_bytes(std::int32_t tokens);
 
 /**
+ * A shared expert computed outside the calls above (a loop adapter's, with its low-rank updates),
+ * added with its gate: y[n, t] += shared[t] * expert[n, t] for expert and y FP32 [N, tokens]
+ * contiguous and shared FP32 [tokens], in FP32 with one rounding of the product's sum. The oracle
+ * evaluates it in FP64.
+ */
+void moe_experts_add_scaled(const Tensor& expert, const Tensor& shared, Tensor& y,
+                            cudaStream_t stream);
+
+/**
  * Edge0's latent MoE over GGUF block banks: Qwen3.8-Flash-Next's router and shared expert, with
  * routed experts that work in a latent width L (1792 or 1280) of one of G = 8 projection groups:
  *
@@ -249,9 +264,12 @@ void moe_experts_gguf_combine(std::span<const Tensor> parts, Tensor& y, cudaStre
  * D, U and each routed projection on the matrix kernel where the block type has one (the routed
  * experts with at most kGgufMoeVectorPairs pairs of a call of up to kGgufMoeSplitTokens tokens keep
  * the vector products), as moe_experts_gguf chooses. The choice depends on the call's width and
- * routing only. Encoder, decoder, labels and scales are device memory; routed tables may point at
- * banks, cache slots or mapped host memory as in moe_experts_gguf (device memory past eight tokens,
- * with 256 zero bytes after the last expert of the down bank).
+ * routing only. Where the routed experts are NVFP4 and their tables permit NVFP4 activations
+ * (GgufExpertTable::a4, gguf::moe_matrix_fp4), the matrix kernel quantizes a_p and h_p to NVFP4
+ * instead of q8_1. Encoder, decoder, labels and scales are device memory; routed tables may point
+ * at banks, cache slots or mapped host memory as in moe_experts_gguf (device memory past eight
+ * tokens, with 256 zero bytes after the last expert of each gate, up and down bank: an NVFP4
+ * activation's 512-value steps read past a row of L values).
  *
  * The independent oracle decodes every stored block and the scales, and evaluates the formula in
  * FP64 from the public BF16 input with the q8_1 points above; y is compared as FP32 by relative L2
@@ -391,14 +409,14 @@ struct NativeMoeWeights {
  * weighted merge in FP64 from public BF16 m. Middle products, activation quantization and
  * reduction order are private arithmetic, not oracle boundaries. Repeats with fixed operands
  * and profile are bit-exact. Optional `parts` is U8 [10,tokens]: zero excludes that routed
- * contribution, nonzero evaluates it; null includes every route. The shared expert always
- * contributes. Excluded experts' weight operands are never read. A caller may compute those
+ * contribution, nonzero evaluates it; null includes every route. A null `shared` leaves the
+ * shared expert out (its banks are not read). Excluded experts' weight operands are never read. A caller may compute those
  * experts on the CPU and add their weighted sum after both parts finish.
  * Caller-owned workspace and operand tables are graph-stable;
  * live inputs, weights, output and workspace do not overlap.
  */
 void moe_experts_native(const Tensor& m, const Tensor& ids, const Tensor& weights,
-                        const Tensor& shared, const NativeMoeWeights& banks,
+                        const Tensor* shared, const NativeMoeWeights& banks,
                         const Tensor* parts, WorkspaceArena& workspace, Tensor& y, cudaStream_t stream);
 
 } // namespace ninfer::ops
