@@ -626,8 +626,10 @@ void OperationalLog::engine_capacity(const GenerationService& service) const {
     const bool own_cache = architecture == "Gemma4ForCausalLM" ||
                            architecture == "FlintForCausalLM" ||
                            architecture == "DeepseekV41ForCausalLM" ||
+                           architecture == "HYV4FlashForCausalLM" ||
                            architecture == "Inkling2ForCausalLM" ||
-                           architecture == "Qwen4ExpForCausalLM";
+                           architecture == "Qwen4ExpForCausalLM" ||
+                           architecture == "Qwen4ForCausalLM";
     if (cache.enabled && own_cache) {
         // These families keep state images of their own (runtime/engine/context_image_store.h),
         // not the checkpoint catalog's cells.

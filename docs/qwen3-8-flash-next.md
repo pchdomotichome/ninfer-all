@@ -164,6 +164,9 @@ its name, `weight_scale_inv` is the dequantization multiplier. Source overrides 
 selected checkpoint's layout, including MTP. Unscaled FP8 banks are refused.
 An FP8 text checkpoint still needs a separate supported table source: IQ4_NL GGUF or HF BF16
 shards. Import of the FP8 checkpoint's own n-gram encoding is not implemented.
+`qwen3_8_flash_next_q8` writes every routed and shared expert, the MTP block's too, as GGUF Q8_0
+banks instead (8.5 bits a weight), which disk residency and tensor parallelism take; the other
+recipe's native expert rows take the device and host placements only.
 
 ```bash
 python3.11 -m tools.convert --model /path/to/HF-BF16-checkpoint \
@@ -952,8 +955,9 @@ likeliest tokens of each position. The model verifies them as it verifies MTP's 
 same acceptance, so every committed token is the model's own draw. `--draft-min-p P` verifies up
 to the first draft whose selector confidence (its weight among the 16) is at or below P. A single
 request's proposal and its commits run from CUDA Graphs captured at startup. `--lookup-ngram N`
-proposes from the context in place of the drafter as it does under MTP; `--adaptive-mtp` needs
-`--spec mtp`, and pipeline stages are refused. The drafter's mathematics is in
+proposes from the context in place of the drafter as it does under MTP; `--adaptive-mtp` picks
+a lone request's draft width up to `--draft-tokens` from measured survival and round time, and
+pipeline stages are refused. The drafter's mathematics is in
 [DFlash and DFlash2](maintainer/dflash.md#qwen38-flash-next).
 
 `--spec dspine --draft-model PATH --draft-tokens N` drafts instead with a

@@ -6,6 +6,7 @@
 #include "core/device.h"
 #include "core/device_wait.h"
 #include "core/gpu_clock_floor.h"
+#include "core/host_memory.h"
 #include "core/io_priority.h"
 #include "core/nvtx.h"
 #include "core/startup.h"
@@ -19,6 +20,7 @@
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/deepseek_v41_core.h"
 #include "runtime/engine/flint_core.h"
+#include "runtime/engine/hy4_flash_core.h"
 #include "runtime/engine/inkling2_core.h"
 #include "runtime/engine/gemma4_core.h"
 #include "runtime/engine/qwen4_exp_core.h"
@@ -52,8 +54,8 @@ namespace {
 // the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
-           runtime::is_deepseek_v41_artifact(path) || runtime::is_inkling2_artifact(path) ||
-           runtime::is_qwen4_exp_artifact(path);
+           runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
+           runtime::is_inkling2_artifact(path) || runtime::is_qwen4_exp_artifact(path);
 }
 
 // Those families keep context caches of their own (context_image_store.h), which the checkpoint
@@ -134,13 +136,13 @@ EngineOptions with_expert_disk_reads(EngineOptions options) {
 // partial-sum exchange is the Qwen3.5 Program's and Flash-Next's; the other families divide only
 // their routed experts and sum them their own way.
 EngineOptions with_family_attention(EngineOptions options) {
-    // Flash-Next stores FP32 keys and values once in F16; Gemma 4, Flint and Inkling 2 keep F16
-    // caches under either name; DeepSeek-V4.1 refuses it in its core. The Qwen3.5 Program's
-    // attention reads BF16.
+    // Flash-Next and dense Qwen4 store FP32 keys and values once in F16; Gemma 4, Flint and
+    // Inkling 2 keep F16 caches under either name; DeepSeek-V4.1 refuses it in its core. The
+    // Qwen3.5 Program's attention reads BF16.
     if (options.kv_cache == KvCacheStorage::Float16 && !own_family_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--kv-dtype fp16 applies to Qwen4ExpForCausalLM, Gemma 4, Flint and Inkling 2 "
-            "artifacts");
+            "--kv-dtype fp16 applies to Qwen4ExpForCausalLM, Qwen4ForCausalLM, Gemma 4, Flint "
+            "and Inkling 2 artifacts");
     }
     // Inkling 2's release trained with an MXFP8 KV cache, so without --kv-dtype the family stores
     // MXFP8; no other family implements it. Flint and DeepSeek-V4.1 keep one cache of their own,
@@ -150,7 +152,8 @@ EngineOptions with_family_attention(EngineOptions options) {
         options.kv_cache = KvCacheStorage::Mxfp8;
     }
     if (options.kv_cache_automatic && (runtime::is_flint_artifact(options.artifact_path) ||
-                                       runtime::is_deepseek_v41_artifact(options.artifact_path))) {
+                                       runtime::is_deepseek_v41_artifact(options.artifact_path) ||
+                                       runtime::is_hy4_flash_artifact(options.artifact_path))) {
         options.kv_cache = KvCacheStorage::BFloat16;
     }
     if (options.kv_cache == KvCacheStorage::Mxfp8 && !inkling2) {
@@ -163,17 +166,19 @@ EngineOptions with_family_attention(EngineOptions options) {
     }
     // Inkling 2 runs its release's passes; LoopCD-Hidden may guide its last.
     if (inkling2 && (options.loop_depth.passes != 0 || !options.loop_depth.adapter.empty())) {
-        throw std::invalid_argument("--loop-adapter and --loop-passes apply to Qwen3_5ForCausalLM "
-                                    "and Qwen4ExpForCausalLM artifacts; Inkling 2 runs its core "
-                                    "three times");
+        throw std::invalid_argument("--loop-adapter and --loop-passes apply to Qwen3_5ForCausalLM, "
+                                    "Qwen4ExpForCausalLM and DeepseekV41ForCausalLM artifacts; "
+                                    "Inkling 2 runs its core three times");
     }
     if (!options.loop_depth.defaulted() && !inkling2 &&
         own_family_artifact(options.artifact_path) &&
-        !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
+        !runtime::is_qwen4_exp_artifact(options.artifact_path) &&
+        !runtime::is_deepseek_v41_artifact(options.artifact_path)) {
         throw std::invalid_argument("--loop-adapter, --loop-passes, --loop-cd-mode, "
                                     "--loop-cd-omega and --loop-cd-ref apply to "
-                                    "Qwen3_5ForCausalLM and Qwen4ExpForCausalLM artifacts with a "
-                                    "loop adapter, the LoopCD flags also to Inkling2ForCausalLM");
+                                    "Qwen3_5ForCausalLM, Qwen4ExpForCausalLM and "
+                                    "DeepseekV41ForCausalLM artifacts with a loop adapter, the "
+                                    "LoopCD flags also to Inkling2ForCausalLM");
     }
     // LoopCD-Logits runs the coda and head a second time a token: Inkling 2 implements it; a
     // Qwen3.5-core loop adapter takes LoopCD-Hidden (docs/looped-qwen.md#loopcd-logits).
@@ -198,15 +203,15 @@ EngineOptions with_family_attention(EngineOptions options) {
         own_family_artifact(options.artifact_path) &&
         !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
         throw std::invalid_argument(
-            "--tensor-parallel-transport applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM "
-            "and Qwen4ExpForCausalLM artifacts");
+            "--tensor-parallel-transport applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM, "
+            "Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
     }
     if (options.tensor_parallel_prompt_partials != TensorParallelPartials::Fp32 &&
         own_family_artifact(options.artifact_path) &&
         !runtime::is_qwen4_exp_artifact(options.artifact_path)) {
         throw std::invalid_argument(
             "--tensor-parallel-prompt-partials applies to Qwen3_5ForCausalLM, "
-            "Qwen3_5MoeForCausalLM and Qwen4ExpForCausalLM artifacts");
+            "Qwen3_5MoeForCausalLM, Qwen4ExpForCausalLM and Qwen4ForCausalLM artifacts");
     }
     return options;
 }
@@ -600,12 +605,13 @@ public:
     // Flint: likewise.
     using FlintCore = runtime::FlintCore;
     using DeepSeekV41Core = runtime::DeepSeekV41Core;
+    using Hy4FlashCore    = runtime::Hy4FlashCore;
     using Inkling2Core    = runtime::Inkling2Core;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>,
                               std::unique_ptr<HybridGenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4ExpCore>, std::unique_ptr<Gemma4Core>,
                               std::unique_ptr<FlintCore>, std::unique_ptr<DeepSeekV41Core>,
-                              std::unique_ptr<Inkling2Core>>;
+                              std::unique_ptr<Hy4FlashCore>, std::unique_ptr<Inkling2Core>>;
 
     explicit Impl(EngineOptions engine_options)
         : options(runtime::normalize_engine_options(with_family_speculation(
@@ -670,9 +676,26 @@ public:
             finalize_phase.complete();
             return;
         }
+        if (runtime::is_hy4_flash_artifact(options.artifact_path)) {
+            require_own_core_concurrency(options, "Hy4-Flash", kMaximumConcurrency);
+            auto constructed    = runtime::construct_hy4_flash(options, device);
+            hy4                 = std::move(constructed.instance);
+            load                = std::move(constructed.load);
+            load.cuda_sync_mode = device.sync_mode();
+            load.driver_model   = driver_model_description();
+            model_metadata      = std::move(constructed.model_metadata);
+            sampling_defaults   = hy4->frontend.sampling_defaults();
+            options.cuda_graph_mode =
+                runtime::resolved_cuda_graph_mode(hy4->executor->options().cuda_graphs);
+            StartupPhaseScope finalize_phase(options.startup_observer,
+                                             StartupPhase::EngineFinalize);
+            core = std::make_unique<Hy4FlashCore>(*hy4, device, options);
+            finalize_phase.complete();
+            return;
+        }
         if (options.expert_placement != ExpertPlacement::Contiguous) {
             throw std::invalid_argument("--expert-placement applies to the device experts of "
-                                        "Gemma 4, Flint and Inkling 2");
+                                        "Gemma 4, Flint, Hy4-Flash and Inkling 2");
         }
         if (runtime::is_deepseek_v41_artifact(options.artifact_path)) {
             require_own_core_concurrency(options, "DeepSeek-V4.1-Flash", kMaximumConcurrency);
@@ -728,9 +751,9 @@ public:
             throw std::invalid_argument("expert routing profiles require host or disk experts");
         }
         if (options.speculative.draft_min_p.value_or(0.0F) != 0) {
-            throw std::invalid_argument("--draft-min-p requires Qwen3.8-Flash-Next drafts or a "
-                                        "DSpine drafter of Gemma 4, Flint, DeepSeek-V4.1 or "
-                                        "Inkling 2");
+            throw std::invalid_argument("--draft-min-p requires Qwen3.8-Flash-Next or dense "
+                                        "Qwen4 drafts or a DSpine drafter of Gemma 4, Flint, "
+                                        "DeepSeek-V4.1 or Inkling 2");
         }
         auto constructed  = runtime::construct_model(options, device);
         // construct_model returns the resolved options for this instance. Anything the model had
@@ -864,6 +887,7 @@ public:
                               std::is_same_v<CoreState, std::unique_ptr<Gemma4Core>> ||
                               std::is_same_v<CoreState, std::unique_ptr<FlintCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<DeepSeekV41Core>> ||
+                              std::is_same_v<CoreState, std::unique_ptr<Hy4FlashCore>> ||
                               std::is_same_v<CoreState, std::unique_ptr<Inkling2Core>>) {
                     if (state == nullptr) { throw std::logic_error("Engine core is unavailable"); }
                     f(*state);
@@ -895,6 +919,7 @@ public:
         return gemma      ? gemma->frontend
                : flint    ? flint->frontend
                : deepseek ? deepseek->frontend
+               : hy4      ? hy4->frontend
                : inkling  ? inkling->frontend
                : flash    ? flash->frontend
                           : active->frontend;
@@ -904,6 +929,7 @@ public:
         return gemma      ? gemma->capacity
                : flint    ? flint->capacity
                : deepseek ? deepseek->capacity
+               : hy4      ? hy4->capacity
                : inkling  ? inkling->capacity
                : flash    ? flash->capacity
                           : active->capacity;
@@ -918,6 +944,7 @@ public:
     std::unique_ptr<runtime::Gemma4Instance> gemma;
     std::unique_ptr<runtime::FlintInstance> flint;
     std::unique_ptr<runtime::DeepSeekV41Instance> deepseek;
+    std::unique_ptr<runtime::Hy4FlashInstance> hy4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     LoadSummary load;
     ModelMetadata model_metadata;
@@ -1022,6 +1049,35 @@ private:
         }
     }
 
+public:
+    void warn_if_wddm_vram_spilled() const {
+        for (std::size_t rank = 0; rank < device.size(); ++rank) {
+            bool duplicate = false;
+            for (std::size_t prev = 0; prev < rank; ++prev) {
+                if (device.same_physical_device(prev, rank)) {
+                    duplicate = true;
+                    break;
+                }
+            }
+            if (duplicate) { continue; }
+            const RankContext& ctx = device.rank(rank);
+            const auto local       = local_video_memory_bytes(ctx.props.luid);
+            if (!local || local->usage_bytes <= local->budget_bytes) { continue; }
+            const double usage_gib  = static_cast<double>(local->usage_bytes) / double(1ULL << 30);
+            const double budget_gib = static_cast<double>(local->budget_bytes) / double(1ULL << 30);
+            const double spill_mib =
+                static_cast<double>(local->usage_bytes - local->budget_bytes) / double(1ULL << 20);
+            runtime::publish_diagnostic(
+                options.diagnostic_observer, DiagnosticLevel::Warning,
+                "device %d (%s) exceeds its WDDM dedicated VRAM budget (%.2f GiB used vs %.2f "
+                "GiB budget; ~%.0f MiB spilled into shared system memory over PCIe): decode and "
+                "prefill may slow down sharply; reduce --max-context, use a narrower --kv-dtype, "
+                "or move routed experts with --expert-residency host",
+                ctx.device, ctx.props.name, usage_gib, budget_gib, spill_mib);
+        }
+    }
+
+private:
     std::mutex writer_mutex;
     std::condition_variable writer_cv;
     std::deque<PendingWrite> pending_writes;
@@ -1030,6 +1086,8 @@ private:
 };
 
 Engine::Engine(EngineOptions options) {
+    // Opt out of Windows EcoQoS CPU/timer throttling before loading or spawning worker threads.
+    (void)disable_power_throttling();
     // Before the artifact is read: Windows throttles the reads of a process that inherited a low
     // I/O priority (a Task Scheduler task, a service, some IDE terminals).
     if (const auto io = raise_low_io_priority()) {
@@ -1051,6 +1109,7 @@ Engine::Engine(EngineOptions options) {
     StartupObserver startup_observer = options.startup_observer;
     StartupPhaseScope startup_phase(startup_observer, StartupPhase::EngineStartup);
     impl_ = std::make_shared<Impl>(std::move(options));
+    impl_->warn_if_wddm_vram_spilled();
     startup_phase.complete();
 }
 
@@ -1144,6 +1203,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Gemma4Core>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::FlintCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::DeepSeekV41Core>> ||
+                          std::is_same_v<CoreState, std::unique_ptr<Impl::Hy4FlashCore>> ||
                           std::is_same_v<CoreState, std::unique_ptr<Impl::Inkling2Core>>) {
                 return core->score(std::move(prompt.impl_->value), first_target);
             } else {
@@ -1413,7 +1473,8 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
 bool Engine::runs_branches() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation) { return false; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+        impl_->inkling) {
         return true;
     }
     return impl_->active->program->runs_branched_reads();
@@ -1422,7 +1483,7 @@ bool Engine::runs_branches() const {
 bool Engine::read_endpoints_need_drafting() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
     if (impl_->options.purpose != EnginePurpose::Generation || impl_->flash || impl_->gemma ||
-        impl_->flint || impl_->deepseek || impl_->inkling) {
+        impl_->flint || impl_->deepseek || impl_->hy4 || impl_->inkling) {
         return false;
     }
     return impl_->options.speculative.backend != SpeculativeBackend::None;
@@ -1430,7 +1491,8 @@ bool Engine::read_endpoints_need_drafting() const {
 
 std::uint32_t Engine::branch_token_limit() const {
     if (!runs_branches()) { return 0; }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+        impl_->inkling) {
         return std::numeric_limits<std::uint32_t>::max();
     }
     return impl_->active->program->prefill_batch_capacity();
@@ -1465,7 +1527,8 @@ std::uint32_t Engine::concurrent_output_budget(const PreparedPrompt& prompt) con
         throw std::logic_error("concurrent_output_budget requires a Generation Engine");
     }
     if (prompt.impl_ == nullptr) { throw std::invalid_argument("PreparedPrompt is empty"); }
-    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->inkling) {
+    if (impl_->flash || impl_->gemma || impl_->flint || impl_->deepseek || impl_->hy4 ||
+        impl_->inkling) {
         // One sequence at a time: the whole window past the prompt.
         const std::uint32_t prompt_tokens = prompt.impl_->summary.prompt_tokens;
         return prompt_tokens >= impl_->capacity() ? 0U : impl_->capacity() - prompt_tokens + 1U;

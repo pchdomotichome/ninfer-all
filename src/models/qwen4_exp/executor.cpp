@@ -38,6 +38,7 @@
 #include "ninfer/ops/kv_cache_append.h"
 #include "ninfer/ops/kv_stream.h"
 #include "ninfer/ops/linear.h"
+#include "ninfer/ops/linear_swiglu.h"
 #include "ninfer/ops/loop.h"
 #include "ninfer/ops/moe_experts.h"
 #include "ninfer/ops/moe_route.h"
@@ -345,8 +346,8 @@ struct GdnPlan {
     std::int32_t key_heads = 0, value_heads = 0;
 };
 
-// A sparse-attention mixer's operands: both KV heads, or a tensor-parallel rank's one with its
-// query heads (the indexer whole either way).
+// A sparse-attention mixer's operands: every KV head, or a tensor-parallel rank's with their query
+// heads (the indexer whole either way).
 struct QsaPlan {
     Projection query, gate, key, value, index, output;
     Tensor query_norm, key_norm, index_query_norm, index_key_norm;
@@ -357,6 +358,30 @@ struct PlePlan {
     Projection key, value;
     Tensor norm_key, norm_query, norm_conv, convolution;
 };
+
+// Dense Qwen4's MLP on its rank: gate and up as one GGUF parent (one SwiGLU call that quantizes
+// its input once) or as two operands (the two-parent SwiGLU, which takes any stored format and
+// shape: a tensor-parallel rank's run of the rows, NInfer's own formats), and down. `rows` is the
+// middle width the rank holds.
+struct DensePlan {
+    ops::SingleProjectionWeight gate_up; // the joined parent, or the gate alone beside `up`
+    std::optional<ops::SingleProjectionWeight> up;
+    ops::SingleProjectionWeight down;
+    std::int32_t rows = 0;
+};
+
+// The workspace a DensePlan's call of up to `tokens` columns needs, its activation aside.
+std::size_t dense_workspace(const DensePlan& d, std::int32_t tokens) {
+    const Weight& gu   = d.gate_up.weight;
+    const std::size_t swiglu =
+        d.up ? ops::linear_swiglu_pair_workspace_capacity_bytes(gu.qtype, d.up->weight.qtype, gu.n,
+                                                                gu.k, d.gate_up.policy, 1, tokens)
+             : ops::linear_swiglu_workspace_capacity_bytes(gu.qtype, gu.n, gu.k, d.gate_up.policy,
+                                                           1, tokens);
+    const Weight& down = d.down.weight;
+    return std::max(swiglu, ops::linear_workspace_capacity_bytes(down.qtype, down.n, down.k,
+                                                                 d.down.policy, 1, tokens));
+}
 
 // One projection of every expert of a layer, as a device table of expert base pointers on the
 // layer's device.
@@ -570,7 +595,8 @@ struct MoePlan {
     std::uint32_t expert_begin = 0, expert_end = 0;
     std::uint32_t group_begin = 0, group_end = 0;
     bool iq1m_matrix = true; // ExecutorOptions::iq1m_matrix
-    bool nvfp4_a4    = false; // ExecutorOptions::nvfp4_a4
+    bool nvfp4_a4       = false; // ExecutorOptions::nvfp4_a4
+    std::int32_t hidden = 2560;  // TextConfig::hidden_size: 2560 or 2048
 
     [[nodiscard]] ops::GgufMoeWeights banks() const {
         ops::GgufMoeWeights out{gate.view(),
@@ -581,9 +607,12 @@ struct MoePlan {
                                 shared_down_table.view(),
                                 static_cast<std::int32_t>(gate.pointers.size()),
                                 device_resident,
-                                shared_gate_table.rows > 0 ? shared_gate_table.rows : 640,
+                                shared_gate_table.rows > 0 ? shared_gate_table.rows
+                                : hidden == 2048           ? 512
+                                                           : 640,
                                 iq1m_matrix,
-                                static_cast<const float*>(expert_scales.data)};
+                                static_cast<const float*>(expert_scales.data),
+                                hidden};
         for (ops::GgufExpertTable* table :
              {&out.gate, &out.up, &out.down, &out.shared_gate, &out.shared_up, &out.shared_down}) {
             table->a4 = nvfp4_a4;
@@ -701,7 +730,8 @@ struct LayerPlan {
     std::optional<GdnPlan> gdn;
     std::optional<QsaPlan> qsa;
     std::optional<PlePlan> ple;
-    MoePlan moe;
+    MoePlan moe;                    // empty where `dense` is set
+    std::optional<DensePlan> dense; // dense Qwen4
     // A layer the loop adapter updates: its shared expert's projections.
     std::optional<SharedExpertPlan> shared_expert;
     // A looping run's visit with work of the adapter's.
@@ -1356,7 +1386,9 @@ struct Executor::Impl {
 
     Impl(const Model& m, DeviceContext& d, ExecutorOptions o)
         : model(m), device(d), options(std::move(o)), config(m.config()),
-          ngram(derive_ngram_hash_constants(config.ngram)) {
+          // Dense Qwen4 without PLE has no n-gram hash: its constants stay empty.
+          ngram(config.ple_embed_dim != 0 ? derive_ngram_hash_constants(config.ngram)
+                                          : NgramHashConstants{}) {
         if (options.prefill_chunk == 0 || options.prefill_chunk > kMaxChunk || options.sequences == 0 ||
             options.max_context == 0) {
             throw std::invalid_argument("qwen4_exp executor: chunk must be in [1, 4096]");
@@ -2140,10 +2172,15 @@ struct Executor::Impl {
                 {static_cast<std::int32_t>(config.ple_conv_kernel_size), width}, scalar_dtype());
             plan.ple = std::move(ple);
         }
+        if (lw.dense) {
+            plan.dense = make_dense_plan(*lw.dense);
+            return plan;
+        }
         const auto h    = static_cast<std::int32_t>(config.hidden_size);
         plan.moe.router = direct(model, lw.moe.router, {h, static_cast<std::int32_t>(experts)});
         plan.moe.shared_gate = direct(model, lw.moe.shared_score, {h});
         plan.moe.iq1m_matrix = options.iq1m_matrix;
+        plan.moe.hidden      = static_cast<std::int32_t>(config.hidden_size);
         plan.moe.nvfp4_a4    = options.nvfp4_a4;
         if (lw.moe.expert_scales) {
             plan.moe.expert_scales = direct(model, *lw.moe.expert_scales,
@@ -2202,6 +2239,26 @@ struct Executor::Impl {
         plan.moe.shared_up_table   = make_table(model, std::span(&lw.moe.shared_up, 1));
         plan.moe.shared_down_table = make_table(model, std::span(&lw.moe.shared_down, 1));
         return plan;
+    }
+
+    // Dense Qwen4's MLP operands on the layer's device (DensePlan).
+    [[nodiscard]] DensePlan make_dense_plan(const DenseWeights& w) const {
+        const ops::WeightInput gate = model.input(w.gate);
+        const ops::WeightInput up   = model.input(w.up);
+        const auto gguf             = [](const ops::WeightInput& input) {
+            return !input.weight.parts.empty() && input.weight.parts.front().parent != nullptr &&
+                   is_gguf(input.weight.parts.front().parent->geometry.format);
+        };
+        DensePlan out;
+        if (const std::array inputs{gate, up}; gguf(gate) && ops::joins(inputs)) {
+            out.gate_up = ops::prepare_linear_swiglu_weight(gate, up);
+        } else {
+            out.gate_up = ops::prepare_linear_weight(gate);
+            out.up      = ops::prepare_linear_weight(up);
+        }
+        out.down = ops::prepare_linear_weight(model.input(w.down));
+        out.rows = out.down.weight.k;
+        return out;
     }
 
     // A layer's latent operands on its device: the groups [begin, end) of its encoder and decoder
@@ -2276,10 +2333,12 @@ struct Executor::Impl {
             static_cast<std::int32_t>(config.hc_count),
             static_cast<std::int32_t>(config.hidden_size),
             static_cast<std::int32_t>(config.hc_lowrank), t);
-        bytes = std::max(
-            {bytes, ops::moe_experts_gguf_workspace_bytes(t, config.expert_output_scales),
-             ops::moe_route_workspace_bytes(t, static_cast<std::int32_t>(config.num_experts))});
-        if (tensor()) {
+        if (!config.dense()) {
+            bytes = std::max(
+                {bytes, ops::moe_experts_gguf_workspace_bytes(t, config.expert_output_scales),
+                 ops::moe_route_workspace_bytes(t, static_cast<std::int32_t>(config.num_experts))});
+        }
+        if (tensor() && !config.dense()) {
             // A rank's experts' fixed-point part, held beside the part's own workspace.
             bytes = std::max(
                 bytes, ops::moe_experts_gguf_part_workspace_bytes(t, config.expert_output_scales) +
@@ -2295,10 +2354,18 @@ struct Executor::Impl {
         }
         if (mtp && rank == model.head_rank()) {
             planned.push_back(&mtp->layer);
+            if (!config.dense()) {
+                bytes = std::max(
+                    {bytes,
+                     ops::moe_route_workspace_bytes(
+                         t, static_cast<std::int32_t>(model.mtp_config()->num_experts)),
+                     // The MTP block's calls over cached experts only: their kept ids and weights.
+                     ops::moe_experts_gguf_workspace_bytes(t) +
+                         2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 *
+                              256)});
+            }
             bytes = std::max(
                 {bytes,
-                 ops::moe_route_workspace_bytes(
-                     t, static_cast<std::int32_t>(model.mtp_config()->num_experts)),
                  projection_workspace(mtp->fc_embedding, t),
                  projection_workspace(mtp->fc_hidden,
                                       t * static_cast<std::int32_t>(config.hc_count)),
@@ -2309,13 +2376,11 @@ struct Executor::Impl {
                            static_cast<std::int32_t>(model.resources().public_token_count), 1,
                            static_cast<std::int32_t>(options.sequences)) +
                            round_up(std::uint64_t(options.sequences) * 4)
-                     : 0,
-                 // The MTP block's calls over cached experts only: their kept ids and weights.
-                 ops::moe_experts_gguf_workspace_bytes(t) +
-                     2 * ((std::size_t(config.num_experts_per_tok) * t * 4 + 255) / 256 * 256)});
+                     : 0});
         }
         for (const LayerPlan* layer : planned) {
             const LayerPlan& plan = *layer;
+            if (plan.dense) { bytes = std::max(bytes, dense_workspace(*plan.dense, t)); }
             if (plan.moe.native) {
                 bytes = std::max(bytes, ops::moe_experts_native_workspace_bytes(t));
             }
@@ -2365,9 +2430,10 @@ struct Executor::Impl {
                                   ops::sparse_softmax_attention_workspace_bytes(t)});
             }
             if (plan.ple) {
-                bytes = std::max({bytes,
-                                  projections_workspace({&plan.ple->key, &plan.ple->value}, t),
-                                  ops::ple_inject_workspace_bytes(t)});
+                bytes = std::max(
+                    {bytes, projections_workspace({&plan.ple->key, &plan.ple->value}, t),
+                     ops::ple_inject_workspace_bytes(static_cast<std::int32_t>(config.hidden_size),
+                                                     t)});
             }
             if (plan.loop) { bytes = std::max(bytes, loop_workspace(plan, t)); }
         }
@@ -2464,9 +2530,15 @@ struct Executor::Impl {
         const std::uint64_t h     = config.hidden_size;
         const std::uint64_t width = std::uint64_t(config.hc_count) * h;
         // Flash-Next FP32 K/V plus BF16 index projections occupy 5,376 bytes/column;
-        // even the 6,144-row BF16 floor below covers them and the FP32 key-norm plane.
-        const std::uint64_t plane = std::max<std::uint64_t>(width, 6144); // widest BF16 plane rows
-        const std::uint64_t row_b = options.ngram ? ops::ngram_row_bytes(options.ngram->format) : 0;
+        // even the 6,144-row BF16 floor below covers them and the FP32 key-norm plane. Dense
+        // Qwen4's MLP activation takes plane a.
+        std::uint64_t middle = config.intermediate_size;
+        if (mtp && config.dense()) {
+            middle = std::max<std::uint64_t>(middle, model.mtp_config()->intermediate_size);
+        }
+        const std::uint64_t plane =
+            std::max<std::uint64_t>({width, 6144, middle}); // widest BF16 plane rows
+        const std::uint64_t row_b = options.ngram ? options.ngram->layout.row_bytes : 0;
         if (tensor()) {
             RankBinding bind(device, 0);
             const std::size_t room = workspace_bytes(0) - (16U << 20);
@@ -3149,6 +3221,8 @@ struct Executor::Impl {
     }
 
     void allocate_cache() {
+        // Dense Qwen4 routes nothing.
+        if (config.dense()) { return; }
         const std::uint64_t pairs =
             std::uint64_t(config.num_experts_per_tok) * options.prefill_chunk;
         const auto expert = expert_layers();
@@ -3184,6 +3258,7 @@ struct Executor::Impl {
                 const auto& native = *plan->moe.native;
                 HybridExpertLayer layer;
                 layer.rank = plan->rank;
+                layer.top  = config.num_experts_per_tok;
 #if defined(__linux__)
                 layer.registered = true; // native Host bindings use Residency::Registered
 #endif
@@ -3335,6 +3410,7 @@ struct Executor::Impl {
             MissLayer layer;
             layer.rank    = plan->rank;
             layer.experts = plan->moe.gate.pointers.size();
+            layer.top     = config.num_experts_per_tok;
             const ExpertTable* tables[3] = {&plan->moe.gate, &plan->moe.up, &plan->moe.down};
             const std::span<const ExpertLocation> located[3] = {moe->located_gate, moe->located_up,
                                                                 moe->located_down};
@@ -3715,7 +3791,9 @@ struct Executor::Impl {
         auto& sequence    = sequences.at(s);
         if (std::find(verified.begin(), verified.end(), &sequence) != verified.end()) { verified.clear(); }
         sequence.position = 0;
-        sequence.context  = NgramContext::sequence_start(ngram, config.eos_token_id);
+        sequence.context  = ngram.order != 0
+                                ? NgramContext::sequence_start(ngram, config.eos_token_id)
+                                : NgramContext{};
         sequence.media_columns.clear();
         sequence.media_rope.clear();
         sequence.rope_delta  = 0;
@@ -3827,7 +3905,7 @@ struct Executor::Impl {
         const std::size_t heads = config.ngram_heads();
         if (table) {
             row_ids.resize(tokens.size() * heads);
-            row_b = ops::ngram_row_bytes(options.ngram->format);
+            row_b = options.ngram->layout.row_bytes;
         }
         media_runs.clear();
         mrope = false;
@@ -3939,7 +4017,7 @@ struct Executor::Impl {
     // reading, uploaded to the rank once read. The pass's first upload waits for the read between
     // a pair of stall events.
     void stage_rows(RankState& rank) {
-        const std::size_t bytes = row_ids.size() * ops::ngram_row_bytes(options.ngram->format);
+        const std::size_t bytes = row_ids.size() * options.ngram->layout.row_bytes;
         RankState& reader       = ranks[rows_rank];
         await_rows(reader);
         std::span<std::uint8_t> rows = staged_rows(reader, bytes);
@@ -4329,7 +4407,9 @@ struct Executor::Impl {
         const Tensor rows_z(columns(p.z, vd, span.column, 2), DType::BF16, {dh, nv * span.count});
         Tensor gated_rows(columns(p.gated, vd, span.column, 2), DType::BF16,
                           {dh, nv * span.count});
-        ops::gated_rmsnorm(rows_o, g.norm, rows_z, ops::GateActivation::Sigmoid,
+        ops::gated_rmsnorm(rows_o, g.norm, rows_z,
+                           config.gdn_gate_silu ? ops::GateActivation::Silu
+                                                : ops::GateActivation::Sigmoid,
                            config.rms_norm_eps, gated_rows, s);
         for (const ColumnRun& group : projection_groups(parts, gguf_only(g.output))) {
             const Tensor gated(columns(p.gated, vd, group.column, 2), DType::BF16,
@@ -4467,8 +4547,12 @@ struct Executor::Impl {
         const ops::RopeYarn& yarn = options.rope_yarn;
         // A tensor-parallel share of the heads leaves the fused norm and rotation's head counts.
         const bool share = nk != static_cast<std::int32_t>(config.num_key_value_heads);
+        // The fused norm and rotation fixes theta 1e7 over the first 64 dimensions.
+        const bool fused_rotation =
+            config.rope_theta == 1.0e7F &&
+            static_cast<int>(float(d) * config.partial_rotary_factor) == 64;
         if (mrope || yarn.active() || share || config.fp32_direct || !config.norm_unit_offset ||
-            kv_type == DType::FP32) {
+            kv_type == DType::FP32 || !fused_rotation) {
             // A media prompt: the three-axis positions of its images and video, each pair of
             // rotated dimensions on axis i % 3 (the interleaved MRoPE sections). Under YaRN, text
             // too: the fused norm and rotation fixes the unscaled one, so the rotation is its own
@@ -4726,7 +4810,7 @@ struct Executor::Impl {
         const auto heads     = static_cast<std::int32_t>(config.ngram_heads());
         const auto h         = static_cast<std::int32_t>(config.hidden_size);
         const auto width     = static_cast<std::int32_t>(config.hc_count * config.hidden_size);
-        const auto row_b = static_cast<std::int32_t>(ops::ngram_row_bytes(options.ngram->format));
+        const auto row_b = static_cast<std::int32_t>(options.ngram->layout.row_bytes);
         const Tensor rows(columns(rank.rows, row_b * heads, part.column, 1), DType::U8,
                           {row_b, heads * t});
         Tensor stack(rank.stack + std::size_t(width) * std::size_t(part.column), DType::FP32,
@@ -5027,7 +5111,33 @@ struct Executor::Impl {
         ops::moe_experts_add_scaled(expert, score, y, s);
     }
 
+    // Dense Qwen4's MLP of `mixed` (BF16 [hidden, n] on the rank) into `y` (FP32 [hidden, n]):
+    // the SwiGLU of gate and up into plane a, then down. Under tensor parallelism `y` is the
+    // rank's partial: the products of its run of the middle rows.
+    void run_dense(const DensePlan& d, RankState& rank, const Tensor& mixed, Tensor& y) {
+        WorkspaceArena& ws   = *rank.workspace;
+        const cudaStream_t s = rank.stream;
+        Tensor activation(rank.a, DType::BF16, {d.rows, mixed.ne[1]});
+        {
+            auto scope = ws.scope();
+            if (d.up) {
+                ops::linear_swiglu(mixed, d.gate_up.weight, d.up->weight, activation,
+                                   d.gate_up.policy, ws, s);
+            } else {
+                ops::linear_swiglu(mixed, d.gate_up.weight, activation, d.gate_up.policy, ws, s);
+            }
+        }
+        auto scope = ws.scope();
+        ops::linear(activation, d.down.weight, y, d.down.policy, ws, s);
+    }
+
     void run_moe(const LayerPlan& plan, RankState& rank, std::int32_t t, std::size_t index) {
+        if (plan.dense) {
+            const auto h = static_cast<std::int32_t>(config.hidden_size);
+            Tensor y(rank.y, DType::FP32, {h, t});
+            run_dense(*plan.dense, rank, Tensor(rank.mixed, DType::BF16, {h, t}), y);
+            return;
+        }
         run_routed(plan, rank, t, index);
         if (!plan.own_shared()) { return; }
         const auto h = static_cast<std::int32_t>(config.hidden_size);
@@ -5961,6 +6071,15 @@ struct Executor::Impl {
     // fixed-point part, and stores the part in those columns of its FP32 `partial` [hidden, t].
     void run_moe_share(const LayerPlan& plan, RankState& rank, std::size_t index, float* partial,
                        const ColumnRun& run) {
+        if (plan.dense) {
+            const auto h = static_cast<std::int32_t>(config.hidden_size);
+            Tensor y(partial + std::size_t(h) * std::size_t(run.column), DType::FP32,
+                     {h, run.count});
+            run_dense(*plan.dense, rank,
+                      Tensor(columns(rank.mixed, h, run.column, 2), DType::BF16, {h, run.count}),
+                      y);
+            return;
+        }
         const MoePlan& m     = plan.moe;
         WorkspaceArena& ws   = *rank.workspace;
         const cudaStream_t s = rank.stream;
@@ -6026,9 +6145,9 @@ struct Executor::Impl {
     // Whether a prompt pass that leaves no logits may run its last layer K/V-only: the layer is a
     // sparse-attention one, no DFlash2 tap reads it, and no MTP block follows the prompt over the
     // final stacks (mtp_catch_up reads every chunk's).
-    [[nodiscard]] bool kv_only_allowed() const noexcept {
+    [[nodiscard]] bool kv_only_allowed(bool taps_kept = true) const noexcept {
         return !mtp && !layers.empty() && layers.back().qsa &&
-               (!drafter || tap_of[layers.size() - 1] < 0);
+               (!drafter || !taps_kept || tap_of[layers.size() - 1] < 0);
     }
 
     // `none`: the call may leave no logits (a prompt step's).
@@ -6166,7 +6285,8 @@ struct Executor::Impl {
     // left there; per span instead of per chunk. Device experts run a span's consecutive chunks
     // in one expert call (device_groups), so that several prompts read the layer's experts once;
     // their span is the widest that the memory left beside the caches holds
-    // (allocate_device_span), which may be none.
+    // (allocate_device_span), which may be none. Dense Qwen4 has no experts to read once, and its
+    // MLP runs per chunk: no spans.
     [[nodiscard]] std::uint32_t planned_span_tokens() const {
         const bool native = std::any_of(layers.begin(), layers.end(),
                                         [](const LayerPlan& plan) { return plan.moe.native.has_value(); });
@@ -6175,7 +6295,7 @@ struct Executor::Impl {
         // feeds a prompt a chunk at a time, as pipeline stages do.
         const bool one_rank = std::all_of(segments.begin(), segments.end(),
                                           [](const Segment& segment) { return segment.rank == 0; });
-        if (native || !one_rank || model.tensor_parallel()) { return 0; }
+        if (config.dense() || native || !one_rank || model.tensor_parallel()) { return 0; }
         const std::uint32_t tokens =
             std::min<std::uint32_t>(options.max_context, span_chunks * options.prefill_chunk);
         return tokens > options.prefill_chunk ? tokens : 0;
@@ -6291,7 +6411,7 @@ struct Executor::Impl {
                                    4 + std::uint64_t(config.hidden_size) * 2 + config.hc_count * 4);
         if (vision_context) { bytes += t * 3 * 4; }
         if (table) {
-            bytes += t * config.ngram_heads() * ops::ngram_row_bytes(options.ngram->format);
+            bytes += t * config.ngram_heads() * options.ngram->layout.row_bytes;
         }
         bytes += std::uint64_t(group) *
                  (2 * std::uint64_t(config.num_experts_per_tok) * 4 + 4 + config.hidden_size * 4);
@@ -6317,7 +6437,7 @@ struct Executor::Impl {
         }
         if (table) {
             span_row_bytes = std::size_t(config.ngram_heads()) *
-                             ops::ngram_row_bytes(options.ngram->format);
+                             options.ngram->layout.row_bytes;
             span_rows      = DeviceBuffer(std::size_t(tokens) * span_row_bytes);
             span_host_rows = std::make_unique<PinnedHostBuffer>(span_rows.bytes);
             bytes += span_rows.bytes;
@@ -6346,6 +6466,7 @@ struct Executor::Impl {
         std::size_t at          = 0;
         std::int32_t count      = 0;
         std::uint32_t first     = 0;
+        std::uint32_t state_at  = 0;
         std::span<const std::int32_t> tokens;
     };
 
@@ -6459,7 +6580,7 @@ struct Executor::Impl {
     // a cut, its chunks restart there and cut.state takes the state there (Executor::forward).
     void forward_span(std::uint32_t s, std::span<const std::int32_t> tokens,
                       std::uint32_t logit_rows, std::span<const std::int32_t> next,
-                      PromptCut cut) {
+                      PromptCut cut, std::uint32_t state_at = 0) {
         const std::size_t c = options.prefill_chunk;
         if (span_tokens == 0 || tokens.size() > span_tokens) {
             throw std::invalid_argument("qwen4_exp forward: tokens exceed the prompt span");
@@ -6469,13 +6590,14 @@ struct Executor::Impl {
             throw std::invalid_argument("qwen4_exp forward: the sequence exceeds max_context");
         }
         std::vector<SpanChunk> chunks;
-        const auto chunk_up = [&](std::size_t begin, std::size_t end) {
+        const auto chunk_up = [&](std::size_t begin, std::size_t end, std::uint32_t until) {
             for (std::size_t at = begin; at < end; at += c) {
                 const auto t = static_cast<std::int32_t>(std::min(c, end - at));
                 chunks.push_back({.sequence = &sequence,
                                   .at       = at,
                                   .count    = t,
                                   .first    = sequence.position + std::uint32_t(at),
+                                  .state_at = until,
                                   .tokens   = tokens.subspan(at, std::size_t(t))});
                 check_tokens(chunks.back().tokens,
                              at + std::size_t(t) == tokens.size() ? logit_rows : 1, true);
@@ -6483,11 +6605,11 @@ struct Executor::Impl {
         };
         SpanCut span_cut;
         if (cut.state != nullptr) {
-            chunk_up(0, cut.tokens);
+            chunk_up(0, cut.tokens, sequence.position + cut.tokens);
             span_cut = {.chunk = chunks.size(), .state = cut.state};
-            chunk_up(cut.tokens, tokens.size());
+            chunk_up(cut.tokens, tokens.size(), state_at);
         } else {
-            chunk_up(0, tokens.size());
+            chunk_up(0, tokens.size(), state_at);
         }
         const std::size_t last = chunks.size() - 1;
         const char wanted      = logit_rows > 0 ? 1 : 0;
@@ -6530,6 +6652,7 @@ struct Executor::Impl {
                                   .at       = total + at,
                                   .count    = t,
                                   .first    = sequence.position + std::uint32_t(at),
+                                  .state_at = piece.state_at,
                                   .tokens   = piece.tokens.subspan(at, std::size_t(t))});
                 check_tokens(chunks.back().tokens, 1);
             }
@@ -6646,46 +6769,37 @@ struct Executor::Impl {
             if (narrow_chunk(chunks[k].count)) { calls.push_back({k, k + 1}); }
         }
         const SpanChunk& recorded = chunks[calls.back().last - 1];
-        // The last layer's calls that run, and the chunks that run the whole layer: all, or with a
-        // K/V-only last layer those that share a call with a chunk whose logits are wanted.
-        std::vector<char> last_runs(calls.size(), 1), last_whole(chunks.size(), 1);
-        if (kv_only_allowed()) {
-            std::vector<char> read(chunks.size(), 0);
-            for (std::size_t p = 0; p < lasts.size(); ++p) {
-                if (wanted[p] != 0 && logit_rows > 0) { read[lasts[p]] = 1; }
-            }
-            for (std::size_t c = 0; c < calls.size(); ++c) {
-                const auto first = read.begin() + std::ptrdiff_t(calls[c].first);
-                const auto end   = read.begin() + std::ptrdiff_t(calls[c].last);
-                last_runs[c]     = std::find(first, end, 1) != end ? 1 : 0;
-                std::fill(last_whole.begin() + std::ptrdiff_t(calls[c].first),
-                          last_whole.begin() + std::ptrdiff_t(calls[c].last), last_runs[c]);
-            }
-        }
-        const std::size_t span_pooled_end =
-            layers.size() -
-            (std::find(last_runs.begin(), last_runs.end(), 1) == last_runs.end() ? 1 : 0);
-        // DFlash2: each following sequence's last window positions of the span, chunk by chunk;
-        // their features take consecutive columns, sequence after sequence. A cut's sequence
-        // first takes its last window positions before the cut, which the ring holds there.
+        // DFlash2: each following sequence's positions within its drafter window before its next
+        // kept state (state_at, or the end of its chunks), chunk by chunk; their features take
+        // consecutive columns, sequence after sequence. A cut's sequence first takes its last
+        // window positions before the cut, which the ring holds there.
         std::vector<Capture> span_capture(chunks.size());
         std::vector<ContextRun> span_runs;
         std::size_t cut_runs = 0; // the runs that end at the cut
         if (drafter) {
-            const auto window = static_cast<std::int32_t>(drafter_window());
+            const auto window   = static_cast<std::int64_t>(drafter_window());
             std::int32_t column = 0;
-            // The last window positions of the sequence's chunks among chunks[begin, end).
+            // The positions of the sequence's chunks among chunks[begin, end) that stay within the
+            // drafter window before `target_at` (or the segment's end when 0).
             const auto keep_last = [&](SequenceState* sequence, std::size_t begin,
                                        std::size_t end) {
-                std::int32_t total = 0;
-                std::uint32_t last = 0;
+                std::int32_t total      = 0;
+                std::uint32_t last      = 0;
+                std::uint32_t target_at = 0;
                 for (std::size_t k = begin; k < end; ++k) {
                     if (chunks[k].sequence != sequence) { continue; }
                     total += chunks[k].count;
-                    last = chunks[k].first + std::uint32_t(chunks[k].count);
+                    last      = chunks[k].first + std::uint32_t(chunks[k].count);
+                    target_at = chunks[k].state_at;
                 }
-                const std::int32_t keep = std::min(total, window);
-                std::int32_t skip       = total - keep;
+                const std::int64_t end_at =
+                    target_at == 0 ? std::int64_t(last) : std::int64_t(target_at);
+                const std::int64_t keep_from =
+                    std::max<std::int64_t>(end_at - window, std::int64_t(last) - total);
+                const std::int32_t keep = static_cast<std::int32_t>(
+                    std::max<std::int64_t>(0, std::int64_t(last) - keep_from));
+                if (keep == 0) { return; }
+                std::int32_t skip = total - keep;
                 span_runs.push_back({sequence, column, keep, last - std::uint32_t(keep)});
                 for (std::size_t k = begin; k < end; ++k) {
                     if (chunks[k].sequence != sequence) { continue; }
@@ -6718,6 +6832,31 @@ struct Executor::Impl {
                 throw std::logic_error("qwen4_exp: a span's DFlash2 features exceed their columns");
             }
         }
+        // The last layer's calls that run, and the chunks that run the whole layer: all, or with a
+        // K/V-only last layer those that share a call with a chunk whose logits or last-layer tap
+        // are wanted.
+        std::vector<char> last_runs(calls.size(), 1), last_whole(chunks.size(), 1);
+        if (kv_only_allowed(false)) {
+            std::vector<char> read(chunks.size(), 0);
+            for (std::size_t p = 0; p < lasts.size(); ++p) {
+                if (wanted[p] != 0 && logit_rows > 0) { read[lasts[p]] = 1; }
+            }
+            if (drafter && tap_of[layers.size() - 1] >= 0) {
+                for (std::size_t k = 0; k < chunks.size(); ++k) {
+                    if (span_capture[k].count > 0) { read[k] = 1; }
+                }
+            }
+            for (std::size_t c = 0; c < calls.size(); ++c) {
+                const auto first = read.begin() + std::ptrdiff_t(calls[c].first);
+                const auto end   = read.begin() + std::ptrdiff_t(calls[c].last);
+                last_runs[c]     = std::find(first, end, 1) != end ? 1 : 0;
+                std::fill(last_whole.begin() + std::ptrdiff_t(calls[c].first),
+                          last_whole.begin() + std::ptrdiff_t(calls[c].last), last_runs[c]);
+            }
+        }
+        const std::size_t span_pooled_end =
+            layers.size() -
+            (std::find(last_runs.begin(), last_runs.end(), 1) == last_runs.end() ? 1 : 0);
         void* const own_mixed   = rank.mixed;
         float* const own_inject = rank.inject;
         // Chunk k's MoE input and injection, kept between a layer's two phases.
@@ -6926,7 +7065,8 @@ struct Executor::Impl {
     }
 
     void forward(std::uint32_t s, std::span<const std::int32_t> tokens, std::uint32_t logit_rows,
-                 std::span<const std::int32_t> next, PromptCut cut = {}) {
+                 std::span<const std::int32_t> next, PromptCut cut = {},
+                 std::uint32_t state_at = 0) {
         if (next.size() > prompt_step()) {
             throw std::invalid_argument("qwen4_exp forward: more next tokens than a prompt step");
         }
@@ -6936,7 +7076,7 @@ struct Executor::Impl {
                 "qwen4_exp forward: a cut needs prompt spans and tokens on both of its sides");
         }
         if (tokens.size() > options.prefill_chunk || cut.state != nullptr) {
-            forward_span(s, tokens, logit_rows, next, cut);
+            forward_span(s, tokens, logit_rows, next, cut, state_at);
             return;
         }
         check_tokens(tokens, logit_rows, true);
@@ -6944,13 +7084,20 @@ struct Executor::Impl {
         const std::uint32_t position = sequence.position;
         const Part part{
             .sequence = &sequence, .column = 0, .count = static_cast<std::int32_t>(tokens.size())};
-        // DFlash2: the chunk's last window positions, which the ring keeps. A one-token pass
-        // runs the decode graphs, which capture its column whether or not the drafter follows.
-        const std::int32_t kept =
-            drafter ? std::min(part.count, static_cast<std::int32_t>(drafter_window())) : 0;
-        capture             = {.first = part.count - kept, .count = kept, .column = 0};
-        prompt_pass         = true;
-        kv_only_pass        = logit_rows == 0 && kv_only_allowed();
+        // DFlash2: the chunk's positions within the drafter window before `state_at` (or the
+        // chunk's end). A one-token pass runs the decode graphs, which capture its column whether
+        // or not the drafter follows.
+        const std::int64_t end_at =
+            state_at == 0 ? std::int64_t(position) + part.count : std::int64_t(state_at);
+        const std::int32_t skip =
+            !drafter ? part.count
+                     : static_cast<std::int32_t>(std::clamp<std::int64_t>(
+                           end_at - std::int64_t(drafter_window()) - std::int64_t(position), 0,
+                           part.count));
+        const std::int32_t kept = part.count - skip;
+        capture                 = {.first = skip, .count = kept, .column = 0};
+        prompt_pass             = true;
+        kv_only_pass            = logit_rows == 0 && kv_only_allowed(kept > 0);
         pooled_end          = layers.size() - (kv_only_pass ? 1 : 0);
         const auto end_pass = [&] {
             capture      = {};
@@ -7483,8 +7630,8 @@ struct Executor::Impl {
         RankBinding bind(device, model.head_rank());
         RankState& rank        = ranks[model.head_rank()];
         const std::size_t b    = drafting.size();
-        const std::size_t kk   = options.draft_tokens;
-        const auto w           = static_cast<std::int32_t>(verify_width);
+        const std::size_t kk   = k;
+        const auto w           = static_cast<std::int32_t>(k + 1);
         const std::size_t r    = io_region(options.sequences) / 4;
         std::int32_t* host     = dflash2_stage();
         for (std::size_t j = 0; j < b; ++j) {
@@ -7728,7 +7875,7 @@ struct Executor::Impl {
         if (drafting) {
             run_moe(plan, rank, n, layers.size());
             ops::hyper_connection_write(stack, Tensor(rank.y, DType::FP32, {h, n}), inject, s);
-        } else {
+        } else if (!plan.dense) {
             route(plan, rank, n, layers.size());
         }
         record_mtp_routes(n);
@@ -8712,8 +8859,8 @@ std::uint32_t Executor::position(std::uint32_t sequence) const {
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const std::int32_t> next,
-                       PromptCut cut) {
-    impl_->forward(sequence, tokens, logit_rows, next, cut);
+                       PromptCut cut, std::uint32_t state_at) {
+    impl_->forward(sequence, tokens, logit_rows, next, cut, state_at);
 }
 
 bool Executor::packs_prompts() const noexcept { return impl_->span_tokens != 0; }
