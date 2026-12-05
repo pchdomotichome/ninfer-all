@@ -243,11 +243,33 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (!drafts && speculative.ngram_draft_tokens != 0) {
         throw std::invalid_argument("n-gram copy proposals are not available for " + family);
     }
-    if (speculative.mtp_attention_window.value_or(0) != 0 ||
-        speculative.proposal_head == ProposalHead::Optimized || speculative.ngram_archive_bytes != 0) {
-        throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window, "
-                                    "--lm-head-draft or n-gram archive");
+    if (speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_archive_bytes != 0) {
+        throw std::invalid_argument(family + "'s MTP drafting has no --mtp-attention-window or "
+                                    "n-gram archive");
     }
+    // The MTP block's drafts project through the artifact's proposal head when it stores one,
+    // unless --full-draft-head asks for the whole head; the DFlash2 drafter's with --lm-head-draft
+    // (on Qwen4-35B-A3B 2.5% slower on code, 1.7-2.4% faster on prose than the whole head), where
+    // its attachment gave it a Use of the head (scripts/pods/attach_dflash2.py).
+    const auto& directory      = reader.directory();
+    const bool head_drafts     = mtp || dflash2;
+    const bool stored_proposal = directory.component("text").proposal.has_value() &&
+                                 (!dflash2 || directory.uses.contains(
+                                                  {"proposal/head", "dflash2/final_hidden"}));
+    if (speculative.proposal_head == ProposalHead::Optimized &&
+        (!head_drafts || !stored_proposal)) {
+        throw std::invalid_argument(
+            !head_drafts ? family + " drafts through a proposal head with its MTP block or DFlash2 "
+                                    "drafter only (--spec mtp|dflash2)"
+            : dflash2 && directory.component("text").proposal
+                ? "--lm-head-draft: the artifact's DFlash2 drafter has no Use of its proposal head "
+                  "(attach the drafter again with scripts/pods/attach_dflash2.py)"
+                : "--lm-head-draft: the artifact stores no proposal head (convert it with "
+                  "--proposal)");
+    }
+    const bool proposal =
+        stored_proposal && (mtp ? speculative.proposal_head != ProposalHead::Full
+                                : dflash2 && speculative.proposal_head == ProposalHead::Optimized);
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
@@ -336,8 +358,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
+    load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
     load.vision       = options.enable_vision;
     load.mtp          = mtp;
+    load.proposal     = proposal;
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
     if (dspine) { load.dspine = speculative.draft_model; }
@@ -417,9 +441,13 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     executor.hybrid_experts = options.hybrid_experts;
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;
-    // Host and disk experts trade device KV for expert slots by default.
+    // Host and disk experts trade device KV for expert slots by default; device experts stream it
+    // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
+    // positions with the MTP block, which keeping them resident does not fit).
     executor.kv_resident = options.kv_resident_positions.value_or(
         options.expert_residency == ExpertResidency::Device ? 0 : kDefaultKvResidentPositions);
+    executor.kv_resident_when_short =
+        !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
     executor.tensor_parallel_prompt_partials = options.tensor_parallel_prompt_partials;
     instance->executor = std::make_unique<models::qwen4_exp::Executor>(*model, device, executor);
@@ -517,9 +545,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
             contrast = line;
         }
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: loop adapter, core layers %u-%u in %u pass(es), "
+                           "%s: loop adapter, core layers %u-%u in %u pass(es), "
                            "%zu layer visits a token%s",
-                           loop->core_begin, loop->core_end - 1, loop->passes,
+                           family.c_str(), loop->core_begin, loop->core_end - 1, loop->passes,
                            loop->visits.size(), contrast.c_str());
     }
     if (model->tensor_parallel()) {
@@ -548,10 +576,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         } else {
             publish_diagnostic(
                 options.diagnostic_observer, DiagnosticLevel::Info,
-                "Qwen3.8-Flash-Next: tensor parallelism, by device Gated DeltaNet key "
+                "%s: tensor parallelism, by device Gated DeltaNet key "
                 "heads %s, sparse-attention KV heads %s, %s %s, shared-expert "
                 "middle %s, head rows %s",
-                keys.c_str(), kv.c_str(),
+                family.c_str(), keys.c_str(), kv.c_str(),
                 model->config().latent_moe
                     ? "latent groups cut in each layer nearest the routed experts' shares"
                     : "routed experts",
@@ -571,14 +599,15 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 ? std::string("split by measured speeds")
                 : std::to_string(1.0F - *options.hybrid_experts.dma_share) + " of them";
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "Qwen3.8-Flash-Next: the CPU computes missing experts (%s; %s)",
+                           "%s: the CPU computes missing experts (%s; %s)", family.c_str(),
                            cpu.c_str(), share.c_str());
     }
     if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "%s: %s speculative decoding, %u drafts a round", family.c_str(),
+                           "%s: %s speculative decoding, %u drafts a round%s", family.c_str(),
                            dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
-                           speculative.draft_tokens);
+                           speculative.draft_tokens,
+                           proposal ? ", through the proposal head" : "");
         if (speculative.ngram_draft_tokens != 0) {
             publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                "%s drafts with its %s only; n-gram copy proposals "
@@ -812,6 +841,10 @@ struct Qwen4ExpCore::Impl {
     // Under the automatic drafting with a CPU share of host experts' misses, the widest
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
     const std::uint32_t round_tokens;
+    // The verification columns a round of two to four DFlash2 requests with device experts keeps
+    // within otherwise (round_drafts): eight, the widest call of the GGUF decode kernels; 0 (MTP,
+    // host or disk experts) for no limit.
+    const std::uint32_t round_columns;
     const DiagnosticObserver diagnostics;
     // With --adaptive-mtp, the steps a round drafts and verifies: from one draft, since each draft
     // is a step of the MTP block of its own here, up to `drafts`.
@@ -901,6 +934,10 @@ struct Qwen4ExpCore::Impl {
           reuse_prefixes(options.context_cache.enabled), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
+          round_columns(options.speculative.backend == SpeculativeBackend::DFlash2 &&
+                                options.expert_residency == ExpertResidency::Device
+                            ? 8
+                            : 0),
           diagnostics(options.diagnostic_observer),
           slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
@@ -924,11 +961,13 @@ struct Qwen4ExpCore::Impl {
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
         const std::size_t width = std::size_t(drafts) + 1;
+        // A prompt pass holds one logits column per request that ends its prompt there, and
+        // finish_prompt() finds a request's column by this, with structured output or without.
+        vocab_rows = static_cast<std::size_t>(i.executor->logits(1).ne[0]);
         if (structured_output) {
             token_mask = DeviceBuffer(rows * width * mask_words() * sizeof(std::uint32_t));
             host_mask  = std::make_unique<PinnedHostBuffer>(rows * width * mask_words() *
                                                             sizeof(std::uint32_t));
-            vocab_rows      = static_cast<std::size_t>(i.executor->logits(1).ne[0]);
             saved_logits    = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
             deferred_logits = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
             hold_logits     = DeviceBuffer(rows * vocab_rows * sizeof(__nv_bfloat16));
@@ -2956,13 +2995,20 @@ struct Qwen4ExpCore::Impl {
     // The drafts each request of a round of `b` may verify: every draft, or with round_tokens as
     // many as keep the round's verification within it (with 64 tokens, seven each for eight
     // requests); 0 past that, where the requests decode without drafts. A wider verification
-    // copies every missing expert to the GPU, and its drafts cost more than they keep. More than
-    // kMaximumSpeculativeRows requests decode without drafts.
+    // copies every missing expert to the GPU, and its drafts cost more than they keep. Two to four
+    // DFlash2 requests with device experts keep their round within round_columns (three drafts each
+    // for two, one for three or four); five or more, for whom it leaves no draft, verify every
+    // draft, which decoded faster than none. With host experts that limit decoded slower. More
+    // than kMaximumSpeculativeRows requests decode without drafts.
     [[nodiscard]] std::uint32_t round_drafts(std::size_t b) const {
         if (b > kMaximumSpeculativeRows) { return 0; }
-        if (round_tokens == 0 || b == 0) { return drafts; }
-        const auto width = round_tokens / static_cast<std::uint32_t>(b);
-        return width > 1 ? std::min(drafts, width - 1) : 0;
+        if (b == 0) { return drafts; }
+        if (round_tokens != 0) {
+            const auto width = round_tokens / static_cast<std::uint32_t>(b);
+            return width > 1 ? std::min(drafts, width - 1) : 0;
+        }
+        const auto width = b > 1 ? round_columns / static_cast<std::uint32_t>(b) : 0;
+        return width > 1 ? std::min(drafts, width - 1) : drafts;
     }
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, one token

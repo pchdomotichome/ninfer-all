@@ -81,17 +81,19 @@ EngineOptions with_family_context_cache(EngineOptions options) {
     return options;
 }
 
-// The host token embedding is a Qwen3.5 load placement; the other families bind their own tables.
-// The other families keep their tables on the device, which `auto` selects for them.
+// The host token embedding is a load placement of Qwen3.5 and of Flash-Next's family; the other
+// families bind their own tables on the device, which `auto` selects for them and for Flash-Next.
 EngineOptions with_family_embedding(EngineOptions options) {
     if (options.embedding_residency == EmbeddingResidency::Device ||
         !own_family_artifact(options.artifact_path)) {
         return options;
     }
+    const bool flash_next = runtime::is_qwen4_exp_artifact(options.artifact_path);
     if (options.embedding_residency == EmbeddingResidency::Host) {
+        if (flash_next) { return options; }
         throw std::invalid_argument(
-            "--embedding-residency host applies to Qwen3_5ForCausalLM and "
-            "Qwen3_5MoeForCausalLM artifacts");
+            "--embedding-residency host applies to Qwen3_5ForCausalLM, Qwen3_5MoeForCausalLM "
+            "and Qwen3.8-Flash-Next's family");
     }
     options.embedding_residency = EmbeddingResidency::Device;
     return options;
@@ -229,11 +231,21 @@ EngineOptions with_family_attention(EngineOptions options) {
 // latent experts and decoders makes a token's step cost enough that MTP's verification pays on
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
 // 5,415-token document, 1.23 on prose over two tensor-parallel ranks), while eight requests at
-// once decoded 0.84-0.87 times as fast with drafts as without. Inkling 2 drafts with its DSpark
-// drafter whenever it serves one request at a time: three passes of its core make a token's step
-// cost enough that verification pays with device experts too. Three drafts a round adapting from
-// one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times as
-// fast on greedy prose, 1.41 on code and 1.26 after a 5,748-token document on an RTX 3090, and
+// once decoded 0.84-0.87 times as fast with drafts as without. Qwen4-35B-A3B (hidden 2048) drafts
+// with its MTP block with device experts too when it serves one request on one device, two drafts
+// a round ending at the first draft at or below 0.5, through the proposal head of the published
+// artifacts: on an RTX 3090 (UD-IQ4_XS, UD-IQ1_S) 1.35-1.40 times as fast on code, 1.14-1.19 on
+// greedy prose and 1.09-1.15 on prose at the release's sampling; three drafts without the floor
+// were slower than two, on greedy prose (UD-IQ4_XS) slower than none. It keeps the block where the
+// artifact also carries RadixArk's DFlash2 drafter, which on the same card and artifact (four
+// drafts, the floor 0.7, BF16 or Q8_0 projections) decoded an AIME problem with thinking 1.21-1.23
+// times as fast as the block and code without thinking 1.06-1.07 times, but code with thinking
+// 0.92-0.96 times, greedy prose 0.88-0.89, prose with thinking 0.95-0.98 and sampled prose
+// 0.92-0.94. Inkling 2 drafts with its
+// DSpark drafter whenever it serves one request at a time: three passes of its core make a token's
+// step cost enough that verification pays with device experts too. Three drafts a round adapting
+// from one to three, each round ending after its first draft at or below 0.5, decoded 1.14 times
+// as fast on greedy prose, 1.41 on code and 1.26 after a 5,748-token document on an RTX 3090, and
 // 0.99-1.05 times as fast on prose and 1.24 on code at the release's temperature; with slower
 // decode kernels, a fixed three drafts had decoded sampled prose 0.87-0.95 times as fast, one
 // draft 1.06-1.12 times. Its expert parallelism drafts too: the drafter runs on rank 0 and a
@@ -266,16 +278,20 @@ EngineOptions with_family_speculation(EngineOptions options) {
     if (!flash_next && !runtime::is_gemma4_artifact(options.artifact_path)) { return options; }
     const artifact::Reader reader(options.artifact_path);
     const auto& components = reader.directory().components;
-    const bool latent = flash_next && components.at("text").config.contains("latent_moe");
-    if ((options.expert_residency == ExpertResidency::Device &&
-         !(latent && options.max_concurrency == 1)) ||
+    const auto& text  = components.at("text").config;
+    const bool latent = flash_next && text.contains("latent_moe");
+    const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
+                     text.value("hidden_size", std::int64_t{0}) == 2048;
+    const bool device_drafts =
+        options.max_concurrency == 1 && (latent || (a3b && options.devices.size() <= 1));
+    if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;
     }
     const bool stages = options.devices.size() > 1 && !options.tensor_parallel;
     // The block drafter keeps a slot for every request; past kMaximumSpeculativeRows requests MTP
-    // drafts instead.
-    if (flash_next && !stages && components.contains("dflash2") &&
+    // drafts instead. Qwen4-35B-A3B keeps its MTP block beside RadixArk's drafter.
+    if (flash_next && !a3b && !stages && components.contains("dflash2") &&
         options.max_concurrency <= kMaximumSpeculativeRows) {
         speculative.backend      = SpeculativeBackend::DFlash2;
         speculative.draft_tokens = SpeculativeOptions::kAutomaticDFlash2Tokens;
@@ -288,7 +304,9 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
-    speculative.draft_tokens = SpeculativeOptions::kAutomaticDraftTokens;
+    speculative.draft_tokens = a3b && options.expert_residency == ExpertResidency::Device
+                                   ? SpeculativeOptions::kAutomaticDeviceDraftTokens
+                                   : SpeculativeOptions::kAutomaticDraftTokens;
     // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless
     // --draft-min-p sets the floor.
     if (flash_next && !speculative.draft_min_p) {
