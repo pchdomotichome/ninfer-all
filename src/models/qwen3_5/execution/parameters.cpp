@@ -929,6 +929,9 @@ WeightSpans layer_read_ahead(const BlockParameters& layer, const BlockParameters
                 const ops::SparseMoeWeights* moe = nullptr;
                 if constexpr (std::is_same_v<Kind, ops::SparseMoeWeights>) {
                     moe = &ffn;
+                } else if constexpr (std::is_same_v<Kind, GgufMoeParameters>) {
+                    // The fork's GGUF-blocks banks hold device tables, not Tensor payloads.
+                    return;
                 } else {
                     moe = &ffn.weights;
                 }
