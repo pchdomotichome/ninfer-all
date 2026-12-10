@@ -50,8 +50,8 @@
 namespace ninfer {
 namespace {
 
-// Gemma 4, Flint, DeepSeek-V4.1, Inkling 2 and Flash-Next: families with a core of their own, not
-// the Qwen3.5 load and Program.
+// Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Flash-Next: families with a core of their
+// own, not the Qwen3.5 load and Program.
 bool own_family_artifact(const std::filesystem::path& path) {
     return runtime::is_gemma4_artifact(path) || runtime::is_flint_artifact(path) ||
            runtime::is_deepseek_v41_artifact(path) || runtime::is_hy4_flash_artifact(path) ||
@@ -63,7 +63,15 @@ bool own_family_artifact(const std::filesystem::path& path) {
 // (--prefix-cache-file) of their own; the hybrid prefix cache, the server's default, belongs to the
 // Qwen3.5 Program, and so do prompt grafts, saves of evicted sessions and model suspend.
 EngineOptions with_family_context_cache(EngineOptions options) {
-    if (!own_family_artifact(options.artifact_path)) { return options; }
+    if (!own_family_artifact(options.artifact_path)) {
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw std::invalid_argument(
+                "--host-cache-sharing applies to the families that keep whole state images; "
+                "Qwen3_5ForCausalLM and Qwen3_5MoeForCausalLM share their KV blocks already");
+        }
+        options.context_cache.host_cache_sharing = false;
+        return options;
+    }
     const char* option = nullptr;
     if (!options.grafts.empty()) {
         option = "--graft";
@@ -78,6 +86,9 @@ EngineOptions with_family_context_cache(EngineOptions options) {
                                     "artifacts");
     }
     options.context_cache.mode = ContextCacheMode::Legacy;
+    if (!options.context_cache.host_cache_sharing) {
+        options.context_cache.host_cache_sharing = true;
+    }
     return options;
 }
 
@@ -226,7 +237,8 @@ EngineOptions with_family_attention(EngineOptions options) {
 // CPU share: a layer reads every expert its cache lacks before it runs, so a verification's drafts
 // multiply the reads. Flash-Next takes its DFlash2 drafter where the artifact carries one, which
 // drafted faster than its MTP block, else the block; over pipeline stages, where DFlash2 does not
-// run, the block. Gemma 4 takes its assistant. Edge0's latent-MoE form of Flash-Next also drafts
+// run, the block. Gemma 4 26B-A4B also takes its assistant with device experts when it serves one
+// request on one device, two drafts per round. Edge0's latent-MoE form of Flash-Next also drafts
 // with device experts when it serves one request at a time: each layer's chain of group encoders,
 // latent experts and decoders makes a token's step cost enough that MTP's verification pays on
 // prose too (Edge0-120B-q3k on an A40: 1.28 times as fast on prose, 1.84 on code, 1.49 after a
@@ -258,6 +270,14 @@ EngineOptions with_family_speculation(EngineOptions options) {
         options.purpose != EnginePurpose::Generation) {
         return options;
     }
+    if (runtime::is_flint_artifact(options.artifact_path)) {
+        // Flint has no drafter: serving one request at a time it drafts by context lookup, which
+        // proposes only where the sequence repeats itself.
+        if (options.max_concurrency == 1 && speculative.lookup_ngram == 0) {
+            speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
+        }
+        return options;
+    }
     if (runtime::is_inkling2_artifact(options.artifact_path)) {
         // Inkling 2 drafts with the DSpark drafter its artifact carries while it serves one request
         // at a time, on one device or over its expert parallelism, a lone round's width adapting
@@ -282,8 +302,10 @@ EngineOptions with_family_speculation(EngineOptions options) {
     const bool latent = flash_next && text.contains("latent_moe");
     const bool a3b    = flash_next && !latent && text.contains("num_experts") &&
                      text.value("hidden_size", std::int64_t{0}) == 2048;
-    const bool device_drafts =
-        options.max_concurrency == 1 && (latent || (a3b && options.devices.size() <= 1));
+    const bool gemma_moe = !flash_next && text.value("enable_moe_block", false);
+    const bool single = options.max_concurrency == 1 && options.devices.size() <= 1;
+    const bool two_drafts = single && (a3b || gemma_moe);
+    const bool device_drafts = two_drafts || (latent && options.max_concurrency == 1);
     if ((options.expert_residency == ExpertResidency::Device && !device_drafts) ||
         (flash_next && options.expert_residency == ExpertResidency::Disk)) {
         return options;
@@ -304,13 +326,21 @@ EngineOptions with_family_speculation(EngineOptions options) {
     }
     if (!components.contains("mtp")) { return options; }
     speculative.backend      = SpeculativeBackend::Mtp;
-    speculative.draft_tokens = a3b && options.expert_residency == ExpertResidency::Device
+    speculative.draft_tokens = two_drafts && options.expert_residency == ExpertResidency::Device
                                    ? SpeculativeOptions::kAutomaticDeviceDraftTokens
                                    : SpeculativeOptions::kAutomaticDraftTokens;
     // Flash-Next's chain stops at an unlikely draft, which the round would likely reject, unless
     // --draft-min-p sets the floor.
     if (flash_next && !speculative.draft_min_p) {
         speculative.draft_min_p = SpeculativeOptions::kAutomaticDraftMinP;
+    }
+    // Qwen4-35B-A3B serving one request on one device also verifies a context lookup, up to
+    // kAutomaticLookupDraftTokens: a copy of the context then commits several tokens a round,
+    // where the MTP block's chain stops at two drafts (three with host experts). So does Gemma 4
+    // 26B-A4B with device experts.
+    const bool lookup = a3b || (gemma_moe && options.expert_residency == ExpertResidency::Device);
+    if (single && lookup && speculative.lookup_ngram == 0) {
+        speculative.lookup_ngram = SpeculativeOptions::kAutomaticLookupNgram;
     }
     return options;
 }
@@ -953,6 +983,11 @@ public:
                           : active->capacity;
     }
 
+    // A request arrived: its devices are in use (core/device_wait.h).
+    void note_use() const noexcept {
+        for (const int id : device.device_ids()) { note_device_use(id); }
+    }
+
     EngineOptions options;
     DeviceContext device;
     // Held by each generation and scoring call (GpuClockFloor::hold).
@@ -1212,6 +1247,7 @@ std::vector<float> Engine::score_tokens(std::vector<TokenId> tokens, std::uint32
     }
     PreparedPrompt prompt      = prepare_tokens(std::move(tokens), false);
     const std::size_t expected = prompt.summary().prompt_tokens - first_target;
+    impl_->note_use();
     const std::shared_ptr<void> clock_floor = impl_->clock_floor.hold();
     std::vector<float> result  = std::visit(
         [&](auto& core) -> std::vector<float> {
@@ -1351,6 +1387,7 @@ std::vector<GenerationHandle> Engine::submit_group(std::vector<GenerationSubmiss
             } else if constexpr (std::is_same_v<CoreState, std::unique_ptr<Impl::ScoringCore>>) {
                 throw std::logic_error("Engine generation core is unavailable");
             } else {
+                impl_->note_use();
                 // Held before the core can start a request, so its prompt runs at the floor.
                 std::vector<std::shared_ptr<void>> keep_alive;
                 keep_alive.reserve(queued.size());
@@ -1459,6 +1496,7 @@ GenerationHandle Engine::submit_branches(std::vector<GenerationBranch> branches,
     const PromptSummary summary  = split.prefix.summary();
     const double prepare_seconds = split.prefix.preparation_stats().seconds;
     std::shared_ptr<void> held   = impl_;
+    impl_->note_use();
     if (auto clock_floor = impl_->clock_floor.hold()) {
         held = std::make_shared<HeldEngine>(
             HeldEngine{.engine = impl_, .clock_floor = std::move(clock_floor)});

@@ -77,26 +77,34 @@ std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b, std::string_view lab
 int round_even(double value) { return static_cast<int>(std::nearbyint(value)); }
 
 Size smart_resize_image(int height, int width, std::uint64_t min_pixels, std::uint64_t max_pixels) {
-    if (height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels) {
+    constexpr int cell_pixels     = kFactor * kFactor;
+    const std::uint64_t max_cells = max_pixels / cell_pixels;
+    if (height <= 0 || width <= 0 || min_pixels == 0 || max_pixels < min_pixels || max_cells == 0) {
         throw std::invalid_argument("invalid image resize configuration");
     }
     if (static_cast<double>(std::max(height, width)) / std::min(height, width) > 200.0) {
         throw std::invalid_argument("image aspect ratio must be at most 200");
     }
-    int h                    = round_even(static_cast<double>(height) / kFactor) * kFactor;
-    int w                    = round_even(static_cast<double>(width) / kFactor) * kFactor;
-    const std::uint64_t area = checked_mul(std::max(h, 0), std::max(w, 0), "image area");
-    if (area > max_pixels) {
-        const double beta = std::sqrt(static_cast<double>(height) * width / max_pixels);
-        h = std::max(kFactor, static_cast<int>(std::floor(height / beta / kFactor)) * kFactor);
-        w = std::max(kFactor, static_cast<int>(std::floor(width / beta / kFactor)) * kFactor);
-    } else if (area < min_pixels) {
+    int rows = round_even(static_cast<double>(height) / kFactor);
+    int cols = round_even(static_cast<double>(width) / kFactor);
+    if (std::uint64_t(rows) * cols * cell_pixels < min_pixels) {
         const double beta =
             std::sqrt(static_cast<double>(min_pixels) / (static_cast<double>(height) * width));
-        h = static_cast<int>(std::ceil(height * beta / kFactor)) * kFactor;
-        w = static_cast<int>(std::ceil(width * beta / kFactor)) * kFactor;
+        rows = static_cast<int>(std::ceil(height * beta / kFactor));
+        cols = static_cast<int>(std::ceil(width * beta / kFactor));
     }
-    return {h, w};
+    // Rounding up to the minimum can also overshoot the ceiling. If the short side
+    // needs a full cell, the long side can use at most max_cells on its own.
+    if (std::uint64_t(rows) * cols > max_cells) {
+        const double beta = std::sqrt(static_cast<double>(height) * width / max_pixels);
+        const auto fit    = [&](int pixels) {
+            const auto cells = static_cast<std::uint64_t>(pixels / beta / kFactor);
+            return static_cast<int>(std::clamp(cells, std::uint64_t{1}, max_cells));
+        };
+        rows = fit(height);
+        cols = fit(width);
+    }
+    return {rows * kFactor, cols * kFactor};
 }
 
 Size smart_resize_video(int frames, int height, int width, std::uint64_t min_pixels,
@@ -396,9 +404,9 @@ void add_budget(PreprocessStats& stats, const VisionItem& item, const ProcessorO
 void enforce_media_item_resource_limits(const PreprocessStats& stats);
 void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options);
 
-// Miss builders run concurrently. Claim their aggregate extent before allocating the retained
-// patch payload so an invalid prompt cannot fill the live-byte account and leave another worker
-// waiting for memory that this same request will never release.
+// A request's cache hits, and its miss builders, which run concurrently, claim their extent before
+// a miss allocates its retained patch payload, so that a prompt over the budget cannot fill the
+// live-byte account and leave a worker waiting for memory that this same request holds.
 class ConcurrentMediaBudget {
 public:
     explicit ConcurrentMediaBudget(const ProcessorOptions& options) : options_(options) {}
@@ -1219,14 +1227,58 @@ void enforce_media_item_resource_limits(const PreprocessStats& stats) {
     }
 }
 
-void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options) {
-    if (stats.raw_patches > options.max_raw_patches) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "vision raw patches exceed processor budget");
+std::size_t prepared_patch_features(const ProcessorOptions& options) {
+    return options.inkling    ? std::size_t(3) * options.inkling->patch * options.inkling->patch
+           : options.deepseek ? std::size_t(3) * options.deepseek->patch * options.deepseek->patch
+           : options.gemma    ? std::size_t(3) * options.gemma->patch * options.gemma->patch
+                              : std::size_t(kPatchFeatures);
+}
+
+// The most prepared patch bytes a request's media may reference at once: each image at the patches
+// of its resize bound, each video at one item's capacity, together at most max_patch_bytes.
+std::size_t request_patch_bytes(std::span<ChatPart* const> parts, const ProcessorOptions& options) {
+    const std::uint64_t per_token =
+        options.inkling    ? std::uint64_t(options.inkling->merge) * options.inkling->merge
+        : options.deepseek ? std::uint64_t(options.deepseek->merge) * options.deepseek->merge
+        : options.gemma    ? std::uint64_t(options.gemma->pooling) * options.gemma->pooling
+                           : std::uint64_t(kMerge * kMerge);
+    const std::uint64_t item_patches = kMaximumVisionItemTokens * per_token;
+    const std::uint64_t patch_bytes  = prepared_patch_features(options) * sizeof(std::uint16_t);
+    std::uint64_t total              = 0;
+    for (const ChatPart* part : parts) {
+        std::uint64_t patches = item_patches;
+        if (part->kind == ChatPartKind::Image) {
+            patches =
+                options.inkling ? inkling_part_budget(*part, *options.inkling) * per_token
+                : options.deepseek
+                    ? deepseek_part_budget(*part, *options.deepseek) * per_token
+                : options.gemma
+                    ? gemma_max_patches(gemma_part_budget(*part, *options.gemma), *options.gemma)
+                    : part_options(*part, options).image_max_pixels / (kPatch * kPatch);
+            patches = std::min(patches, item_patches);
+        }
+        total += patches * patch_bytes;
+        if (total >= options.max_patch_bytes) { return options.max_patch_bytes; }
     }
-    if (stats.vision_tokens > options.max_vision_tokens) {
-        throw ProcessorError(ProcessorErrorKind::BudgetExceeded,
-                             "vision tokens exceed processor budget");
+    return total;
+}
+
+void enforce_media_resource_limits(const PreprocessStats& stats, const ProcessorOptions& options) {
+    if (stats.raw_patches > options.max_raw_patches ||
+        stats.vision_tokens > options.max_vision_tokens) {
+        throw ProcessorError(ProcessorErrorKind::ContextLengthExceeded,
+                             "the prompt's media take more Vision tokens than its context holds");
+    }
+    const std::uint64_t bytes = checked_mul(stats.raw_patches, prepared_patch_features(options) *
+                                                                   sizeof(std::uint16_t),
+                                            "prepared media bytes");
+    if (bytes > options.max_patch_bytes) {
+        throw ProcessorError(
+            ProcessorErrorKind::BudgetExceeded,
+            "the prompt's prepared media reach " +
+                std::to_string((bytes + (1ULL << 20) - 1) >> 20) +
+                " MiB, past the media live-byte capacity (--media-live-mib " +
+                std::to_string(options.max_patch_bytes >> 20) + ")");
     }
 }
 
@@ -1645,7 +1697,8 @@ Processor::Processor(const Tokenizer& tokenizer, const CompiledChatTemplate& cha
       media_cache_(std::move(media_cache)) {
     if (options_.max_encoded_media_bytes == 0 || options_.max_decoded_pixels == 0 ||
         options_.max_decoded_video_pixels == 0 || options_.max_raw_patches == 0 ||
-        options_.max_vision_tokens == 0 || options_.image_min_pixels == 0 ||
+        options_.max_vision_tokens == 0 || options_.max_patch_bytes == 0 ||
+        options_.image_min_pixels == 0 ||
         options_.image_max_pixels < options_.image_min_pixels || options_.video_min_pixels == 0 ||
         options_.video_max_pixels < options_.video_min_pixels || !(options_.video_fps > 0.0) ||
         options_.video_min_frames <= 0 || options_.video_max_frames < options_.video_min_frames ||
@@ -1681,7 +1734,8 @@ std::size_t Processor::count_tokens(std::vector<ChatMessage> messages,
     refuse_image_only_video(parts, options_);
     (void)validate_media_inputs(parts, options_);
     RenderedChat rendered = chat_template_.render(messages, std::move(render_options), control);
-    MediaPreparationPermit request_permit = media_cache_->acquire_request(control);
+    MediaPreparationPermit request_permit =
+        media_cache_->acquire_request(control, request_patch_bytes(parts, options_));
     const media::decode::Policy policy{
         .max_bytes                  = options_.max_encoded_media_bytes,
         .max_decoded_pixels         = options_.max_decoded_pixels,
@@ -1767,7 +1821,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                                      std::to_string(maximum_prompt_tokens));
         }
     }
-    MediaPreparationPermit request_permit = media_cache_->acquire_request(control);
+    MediaPreparationPermit request_permit =
+        media_cache_->acquire_request(control, request_patch_bytes(parts, options_));
     std::atomic<bool> stop_preparation{false};
     const PreparationControl worker_control{
         .deadline     = control.deadline,
@@ -1844,6 +1899,9 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
                     built.item.content_digest = digest;
                     return PreparedMedia{std::move(built.item), std::move(built.payload)};
                 });
+            if (pending.disposition == MediaCacheDisposition::Hit) {
+                request_budget.claim(pending.ready.item);
+            }
             pending_items.push_back(std::move(pending));
         } catch (...) {
             preparation_error = std::current_exception();
@@ -1852,12 +1910,8 @@ ProcessedInput Processor::process(std::vector<ChatMessage> messages,
         }
     }
     MediaCacheRequestStats cache_stats;
-    std::size_t patch_cursor = 0;
-    const std::size_t patch_features =
-        options_.inkling    ? std::size_t(3) * options_.inkling->patch * options_.inkling->patch
-        : options_.deepseek ? std::size_t(3) * options_.deepseek->patch * options_.deepseek->patch
-        : options_.gemma  ? std::size_t(3) * options_.gemma->patch * options_.gemma->patch
-                          : std::size_t(kPatchFeatures);
+    std::size_t patch_cursor           = 0;
+    const std::size_t patch_features = prepared_patch_features(options_);
     for (PendingMedia& pending : pending_items) {
         PreparedMedia media;
         try {

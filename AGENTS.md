@@ -70,11 +70,12 @@ CPU share), and several GPUs divide its GDN key heads, sparse-attention KV heads
 (`--tensor-parallel`).
 Qwen4-35B-A3B (`docs/qwen4-35b-a3b.md`) is the Flash-Next architecture at hidden 2048: 16 query
 heads over 2 KV heads, 32 GDN value heads and 256 routed experts of width 512, eight a token, with
-the family's placements, CPU share, MTP, Vision and tensor parallelism. Qwen released it on
+the family's placements, CPU share, MTP, Vision, loop adapter and tensor parallelism. Qwen released it on
 2026-12-03 (`Qwen4MoeForConditionalGeneration`); its published artifacts are conversions of
 Unsloth's GGUFs (`qwen3_8_flash_next_gguf`, the MTP block from the model's GGUF), and its
 safetensors convert with `qwen3_8_flash_next` or, for disk residency and tensor parallelism,
-`qwen3_8_flash_next_q8`.
+`qwen3_8_flash_next_q8`; a ModelOpt NVFP4 checkpoint of it converts with
+`qwen3_8_flash_next_nvfp4`, its routed experts kept as stored.
 Native Qwen MoE, Gemma MoE, Flint, Hy4-Flash and Inkling 2 also support host/disk expert placements, with
 whole-layer device banks beside the optional persistent cache and the same CPU share of decode
 misses.
@@ -144,13 +145,13 @@ This line builds for **`sm_86`** (the RTX 30 series; that build also runs the RT
 `sm_89`, `120a` (the RTX 50 series and RTX PRO 6000 Blackwell, CUDA 13.1 or newer except 13.2.0 and 13.2.1) and `sm_75`
 (Turing: the TITAN RTX and RTX 20 series, Turing forms of the sm_80 instructions and Turing shapes
 of the kernels past its 64 KiB of shared memory, `docs/maintainer/build-system.md`), with `sm_80`
-(A100 class: device profiles calibrated, not benchmarked) and `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
-attention and prompt routes over emulated Ampere warp primitives). The Docker pipeline packages
-the native Debian 13 archives as `cuda12.9` (`70;75;80;86;89`) and `cuda13.4`
+(A100 class: device profiles calibrated, not benchmarked), `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
+attention and prompt routes over emulated Ampere warp primitives) and `sm_60`/`sm_61` (Pascal: GTX 10 series, TITAN X/Xp, Quadro P-series, Tesla P40/P100; CUDA 12.x only, <=48 KiB FP32 SIMT small-T linear, causal attention and GGUF FlashAttention routes; `sm_61` measured on GTX 1080 Ti and 2x Tesla P40, `sm_60` compile-verified). The Docker pipeline packages
+the native Debian 13 archives as `cuda12.9` (`60;61;70;75;80;86;89`) and `cuda13.4`
 (`75;80;86;89;120a`), with all targets in each shared backend. Portable native packages also combine both CUDA backends
 behind Toolkit-independent launchers, selecting one backend per process. It was tuned on the **NVIDIA
 GeForce RTX 3090** (24 GB) first, and each card's kernel routes now come from its measured device
-profile, built in for every card the Profile column of `docs/gpus.md` marks, from the Tesla V100
+profile, built in for every card the Profile column of `docs/gpus.md` marks, from Pascal
 to Blackwell. Upstream (`Neroued/ninfer`) targets `sm_120a` on RTX
 5090 with native routes that this line's `120a` build does not compile by default; its schedules,
 route tables and published measurements are not authoritative here -- every route table this fork

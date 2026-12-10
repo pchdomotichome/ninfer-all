@@ -551,6 +551,10 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     }
     if (device.size() == 1) {
         read_ahead = execution::ExpertReadAhead::plan(parameters, device.device);
+        if (!parameters.text.split_execution()) {
+            weight_ahead = std::make_unique<WeightReadAhead>();
+            if (!weight_ahead->active()) { weight_ahead.reset(); }
+        }
     }
     if (parameters.text.split_execution()) {
         stage_runtime = make_stage_runtime(device, parameters, *state_images, plan);
@@ -1263,8 +1267,7 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
                                        std::max(work.peak_used(), workspace_logical_peak_bytes)};
     if (workspace_plan.vision) {
         out.vision_workspace = VisionWorkspaceMemorySummary{
-            .aggregate_prompt_tokens = static_cast<std::uint32_t>(
-                std::min<std::uint64_t>(capacity, kMaximumPromptVisionTokens)),
+            .aggregate_prompt_tokens = static_cast<std::uint32_t>(capacity),
             .max_item_tokens        = workspace_plan.vision->max_merged_tokens,
             .general_capacity_bytes = workspace_plan.vision->general_capacity_bytes,
             .encode_peak_bytes      = workspace_plan.vision->encode_peak_bytes,

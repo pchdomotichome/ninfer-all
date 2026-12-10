@@ -33,9 +33,11 @@ namespace ninfer::serve {
 namespace {
 
 int parse_nonnegative_int(const char* text, const char* label) {
+    errno            = 0;
     char* end        = nullptr;
     const long value = std::strtol(text, &end, 10);
-    if (end == text || *end != '\0' || value < 0 ||
+    // Where long has 32 bits (Windows), an out-of-range value reads as INT_MAX with ERANGE.
+    if (end == text || *end != '\0' || errno == ERANGE || value < 0 ||
         value > static_cast<long>(std::numeric_limits<int>::max())) {
         throw std::invalid_argument(std::string("invalid ") + label + ": " + text);
     }
@@ -277,6 +279,7 @@ std::string serve_usage_text(const char* argv0) {
            "  --no-cuda-graph               decode without CUDA Graphs (on by default)\n"
            "  --cuda-graph                  CUDA Graphs also for host or disk experts on\n"
            "                                Windows and WSL2, which decode eagerly by default\n"
+           "                                (the Qwen3.8-Flash-Next family keeps its graphs)\n"
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
@@ -420,6 +423,10 @@ std::string serve_usage_text(const char* argv0) {
            "  --host-cache-max-mib N        with --host-cache-mib auto: the largest budget\n"
            "  --host-cache-percent N        with --host-cache-mib auto: the largest budget as\n"
            "                                a percentage of the machine's memory\n"
+           "  --host-cache-sharing          every family but Qwen3.5's core: a conversation's\n"
+           "                                later host images take the pages an earlier one\n"
+           "                                saved and copy only the rest (default on;\n"
+           "                                --no-host-cache-sharing keeps whole copies)\n"
            "  --max-private-continuations N private continuation catalog (default 2x\n"
            "                                max-concurrency)\n"
            "  --max-shared-prefixes N       shared stable-prefix catalog (default\n"
@@ -548,14 +555,13 @@ std::string serve_usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
-           "  --draft-min-p P               confidence floor 0..1 of Flash-Next MTP, DFlash2\n"
-           "                                or DSpine, of DSpine on Gemma 4, Flint or\n"
-           "                                DeepSeek-V4.1, of DSpark on Gemma 4 and of\n"
-           "                                DSpark or DFlash2 on Inkling 2: a round\n"
-           "                                ends after its first draft at or below P\n"
-           "                                (default 0 with --spec, 0.5 when\n"
-           "                                the engine chooses MTP or Inkling 2's DSpark,\n"
-           "                                0.7 when it chooses DFlash2)\n"
+           "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
+           "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
+           "                                DSpine; Flint and DeepSeek-V4.1 DSpine; and\n"
+           "                                Inkling 2 DSpark, DFlash2 and DSpine. Verify\n"
+           "                                through the first draft at or below P. Default\n"
+           "                                0 with --spec, 0.5 for automatic Flash-Next MTP\n"
+           "                                or Inkling 2 DSpark, 0.7 for automatic DFlash2.\n"
            "  --draft-confidence C          dspark: verify drafts while their confidence is\n"
            "                                at least C, 0..1 (default 0.5; 0 keeps every draft)\n"
            "  --draft-experts N             dspark: each drafter block keeps its N most routed\n"
@@ -592,11 +598,16 @@ std::string serve_usage_text(const char* argv0) {
            "  --ngram-session-mib N         per-session share of that archive (default 128)\n"
            "  --ngram-native-sessions       also recognize the session identities Kilo,\n"
            "                                Codex and Claude send\n"
-           "  --lookup-ngram N              context-lookup drafting alongside --spec (Flint,\n"
-           "                                which has no drafter, and DeepSeek-V4.1 without\n"
-           "                                it): the last N tokens are matched against the\n"
-           "                                sequence so far and what followed is proposed\n"
-           "                                (default 0: off)\n"
+           "  --lookup-ngram N              context-lookup drafting: the last N tokens are\n"
+           "                                matched against the sequence so far and what\n"
+           "                                followed is proposed, alone (Flint, Hy4-Flash,\n"
+           "                                DeepSeek-V4.1, Inkling 2) or where the drafter's\n"
+           "                                proposal would be (default 0: off; without\n"
+           "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
+           "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
+           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
+           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
+           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
@@ -615,7 +626,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --media-urls SIZE             fetch the HTTP(S) image and video URLs of\n"
            "                                requests, each up to SIZE (512K, 20M; at most\n"
            "                                256M); default 0 refuses every URL\n"
-           "  --media-live-mib N            all live prepared media payloads (default 2048)\n"
+           "  --media-live-mib N            all live prepared media payloads, and so one\n"
+           "                                request's (default 2048)\n"
            "  --media-preprocess-threads N  media preprocessing workers (default 0: auto, at\n"
            "                                most 16)\n"
            "\n"
@@ -721,7 +733,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --max-request-mib N           request body limit, enforced before parsing\n"
            "                                (default 384)\n"
            "  --max-pending-requests N      requests waiting for admission (default\n"
-           "                                max(16, max-concurrency))\n"
+           "                                max(16, max-concurrency)); 0 refuses a request past\n"
+           "                                max-concurrency at once\n"
            "  --pending-timeout-ms N        preparation-plus-admission wait (default 600000)\n"
            "  --recover-invariant-failures  on a broken internal invariant, fail the active\n"
            "                                requests and keep serving the queue instead of\n"
@@ -1153,6 +1166,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--host-cache-percent must be in [1,100]");
             }
             options.context_cache.host_cache_percent = static_cast<std::uint32_t>(percent);
+            continue;
+        }
+        if (product::switch_option(arg, "host-cache-sharing", [&](bool on) {
+                options.context_cache.host_cache_sharing = on;
+            })) {
             continue;
         }
         if (arg == "--disk-kv-path") {
@@ -1781,6 +1799,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 parse_nonnegative_int(require_value("--lookup-ngram"), "lookup-ngram"));
             continue;
         }
+        if (arg == "--lookup-draft-tokens") {
+            options.speculative.lookup_draft_tokens = static_cast<std::uint32_t>(parse_nonnegative_int(
+                require_value("--lookup-draft-tokens"), "lookup-draft-tokens"));
+            continue;
+        }
         if (product::switch_option(arg, "prefill-cublas", [&](bool on) { options.prefill_cublas = on; })) {
             continue;
         }
@@ -2045,6 +2068,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 std::move(settings),
                 "--no-prefix-reuse cannot be combined with context-cache capacity options");
         }
+        if (options.context_cache.host_cache_sharing.value_or(false)) {
+            throw product::OptionConflict(
+                {"prefix-reuse", "host-cache-sharing"},
+                "--no-prefix-reuse cannot be combined with --host-cache-sharing");
+        }
         if (options.auto_prefix_grid) {
             throw product::OptionConflict(
                 {"prefix-reuse", "auto-prefix-grid"},
@@ -2157,9 +2185,6 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     }
     if (!options.max_pending_requests_given) {
         options.max_pending_requests = std::max(16U, options.max_concurrency);
-    }
-    if (options.max_pending_requests == 0) {
-        throw std::invalid_argument("--max-pending-requests must be positive");
     }
     if (options.pending_timeout_ms == 0) {
         throw std::invalid_argument("--pending-timeout-ms must be positive");

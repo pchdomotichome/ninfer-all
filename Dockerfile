@@ -37,6 +37,7 @@ RUN apt-get update \
         python3 \
         python3-jinja2 \
         rsync \
+        libzstd-dev \
         zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
@@ -105,9 +106,12 @@ RUN for build in /opt/ninfer/sm* /opt/ninfer/multi; do \
         ln -s ninfer-multicall "$build/$name"; \
       done; \
     done
-COPY scripts/run.sh scripts/download-model.sh /opt/ninfer/
+COPY scripts/run.sh scripts/download-model.sh scripts/model-catalog.txt /opt/ninfer/
 COPY configs/ /opt/ninfer/configs/
 COPY docker/entrypoint.sh /usr/local/bin/ninfer-entrypoint
+# GeForce cards keep CUDA processes at P2 memory clocks; this driver application profile gives
+# NInfer's processes P0 (docs/gpus.md#geforce-memory-clocks).
+COPY scripts/nvidia-application-profile.json /etc/nvidia/nvidia-application-profiles-rc.d/50-ninfer
 
 # nvidia-smi (the "utility" capability) is how the entrypoint reads the GPU's compute capability.
 # Any driver of the CUDA 13 branch runs these binaries through minor-version compatibility.

@@ -143,13 +143,16 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     if (dspark && speculative.lookup_ngram != 0) {
         throw std::invalid_argument("DeepSeek-V4.1: --spec dspark and --lookup-ngram exclude each other");
     }
-    const std::uint32_t lookup_drafts =
-        speculative.lookup_ngram == 0 ? 0
-        : speculative.draft_tokens != 0 ? speculative.draft_tokens
-                                        : SpeculativeOptions::kAutomaticDraftTokens;
-    if (lookup_drafts > 7 || (dspine && (speculative.draft_tokens == 0 ||
-                                         speculative.draft_tokens > 7))) {
+    // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
+    // eight rows, the anchor and seven drafts. Three by default, the width measured on it.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kNarrowLookupDraftTokens, "DeepSeek-V4.1");
+    if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("DeepSeek-V4.1 verifies 1 to 7 drafts a round (--draft-tokens)");
+    }
+    if (!dspine && !dspark && speculative.draft_tokens != 0) {
+        throw std::invalid_argument("DeepSeek-V4.1: --draft-tokens sizes a drafter's rounds; a "
+                                    "context lookup's take --lookup-draft-tokens");
     }
     if ((speculative.draft_min_p.value_or(0.0F) != 0 && !dspine) ||
         speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_draft_tokens != 0 ||
@@ -277,7 +280,7 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
         }
     }
     // The drafter proposes its block's drafts a round, or fewer with --draft-tokens.
-    std::uint32_t drafts = dspine ? speculative.draft_tokens : lookup_drafts;
+    std::uint32_t drafts = dspine ? speculative.draft_tokens : 0;
     if (dspark) {
         const std::uint32_t block = model->dspark_config()->block_size;
         drafts = speculative.draft_tokens != 0 ? speculative.draft_tokens : block;
@@ -316,10 +319,12 @@ ConstructedDeepSeekV41 construct_deepseek_v41(const EngineOptions& options, Devi
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::deepseek_v41::ExecutorOptions executor;
     // One more position than the Engine admits: scoring puts <bos> in front of a window.
+    executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context        = options.max_context + 1;
     executor.sequences          = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs        = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens       = drafts;
+    executor.lookup_tokens      = lookup_drafts;
     executor.dspine             = dspine;
     executor.sampled_drafts     = dspark && options.gumbel_sampling;
     executor.expert_cache_bytes = options.expert_cache_bytes;
@@ -697,7 +702,8 @@ struct DeepSeekV41Core::Request {
     std::uint32_t anchor_at = 0;
     bool reusable           = true;
     // The prompt's images in prompt order, and each image's span rows (BF16 [span][hidden], by
-    // vision item), encoded once when a prompt chunk first reaches the image.
+    // vision item), encoded once when a prompt chunk first reaches the image and dropped once a
+    // chunk begins past it.
     std::vector<MediaMark> media;
     std::vector<std::vector<std::uint16_t>> image_rows;
     double vision_seconds = 0.0;
@@ -761,6 +767,10 @@ struct DeepSeekV41Core::Request {
     bool hold_wanted = false;
     bool stop_rewind = false;
     std::optional<std::uint32_t> hold_after;
+    // A speculative round ended the request (its output policy, or a cancellation): it finishes
+    // once the round has committed what its sequence keeps, so the session it reports is its
+    // slot's.
+    std::optional<FinishReason> finish_after_commit;
     // Banned words (bad_words) with rewinds: the tokens its sequence had read before the generated
     // token where a banned word's hold begins, and the purpose of the draw that took that token,
     // whose logits the slot's hold_logits keep. The hold takes the slot's held state before a
@@ -826,6 +836,9 @@ struct DeepSeekV41Core::Impl {
     const bool holds_ready; // every slot's hold (Executor::hold) has its buffers
     const std::uint32_t drafts;       // a round's drafts at most; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    // A context lookup's drafts a round (--lookup-draft-tokens) and the drafter's (--draft-tokens;
+    // DSpark's keep to dspark_block too).
+    const std::uint32_t lookup_drafts, drafter_drafts;
     const std::uint32_t dspark_block; // --spec dspark: the drafter's block; 0 is off
     const float dspark_floor;         // the confidence a kept draft reaches
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
@@ -856,7 +869,9 @@ struct DeepSeekV41Core::Impl {
     // reuse after the copies before it.
     using Store = ContextImageStore<models::deepseek_v41::SequenceImage, DeepSeekImageHeader>;
     Store store;
-    // The host images' budget bytes the host refused to pin at startup (pin_reserve).
+    // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
+    std::vector<Store::Lineage> lineages;
+    // The host images' budget bytes that could not be pinned at startup (pin_reserve).
     std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
     SessionSlots session;
@@ -908,8 +923,10 @@ struct DeepSeekV41Core::Impl {
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints && options.context_cache.enabled),
-          holds_ready(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
-          lookup_ngram(options.speculative.lookup_ngram), dspark_block(i.executor->dspark_block()),
+          holds_ready(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
+          lookup_ngram(options.speculative.lookup_ngram),
+          lookup_drafts(i.executor->options().lookup_tokens),
+          drafter_drafts(i.executor->draft_tokens()), dspark_block(i.executor->dspark_block()),
           dspark_floor(options.speculative.draft_confidence.value_or(kDSparkConfidenceFloor)),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
@@ -923,7 +940,7 @@ struct DeepSeekV41Core::Impl {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
             const ContextCacheOptions& cache = options.context_cache;
-            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U);
+            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U, device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
@@ -941,11 +958,17 @@ struct DeepSeekV41Core::Impl {
                 executor->image_bytes(0),
                 executor->image_bytes(1),
                 (spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string()) +
-                    loop);
+                    loop,
+                cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile), profile,
+                context_image_store_options(cache, budget, budget, profile, device,
+                                            [executor](std::uint32_t position) {
+                                                return executor->image_stable_bytes(position);
+                                            }),
+                profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
+            lineages.resize(slots.size());
             host_refused   = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
@@ -1510,10 +1533,11 @@ struct DeepSeekV41Core::Impl {
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
+        store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
-            tokens, media, path, position,
-            [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                return executor.save_image(s, at, pages, page_bytes);
+            tokens, media, path, position, lineages[s],
+            [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+                return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
@@ -1544,7 +1568,7 @@ struct DeepSeekV41Core::Impl {
                         const std::vector<MediaMark>& media) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
-            tokens, media,
+            tokens, media, lineages[s],
             [&](const models::deepseek_v41::SequenceImage& header,
                 std::span<std::byte* const> pages, std::size_t page_bytes) {
                 executor.load_image(s, header, pages, page_bytes);
@@ -2089,6 +2113,17 @@ struct DeepSeekV41Core::Impl {
         finish(request, reason);
     }
 
+    // Finishes the request once its sequence holds what its tokens leave: at once when it does
+    // (`committed`), else after the speculative round's commit (finish_after_commit).
+    void finish_committed(const std::shared_ptr<Request>& request, FinishReason reason,
+                          bool committed) {
+        if (committed) {
+            finish(request, reason);
+        } else {
+            request->finish_after_commit = reason;
+        }
+    }
+
     // Readies the request's next prefill step: a prompt admitted with nothing to resume may find a
     // prefix another request stored while it waited (the shared system prompt of requests that
     // arrived together) and starts there. Returns the step's tokens, or nothing when the request
@@ -2360,8 +2395,10 @@ struct DeepSeekV41Core::Impl {
             const auto& span        = item.token_spans.front();
             const std::size_t first = std::max<std::size_t>(span.begin, begin);
             const std::size_t last  = std::min<std::size_t>(span.begin + span.count, end);
-            if (first >= last) { continue; }
             std::vector<std::uint16_t>& rows = r.image_rows[i];
+            // The rows of an image the prompt has passed are not read again.
+            if (span.begin + span.count <= begin) { std::vector<std::uint16_t>().swap(rows); }
+            if (first >= last) { continue; }
             if (rows.empty()) {
                 const auto start = Clock::now();
                 rows.resize(span.count * hidden);
@@ -2715,7 +2752,8 @@ struct DeepSeekV41Core::Impl {
     // of them the policy accepted. The next step feeds the last accepted one (the first when none
     // was, as a single sampled token is fed whatever the policy decides).
     // `committed`: the sequence already holds the state the tokens leave; a speculative round
-    // commits after the policy has decided.
+    // commits after the policy has decided, and a request the policy ends there finishes
+    // after that commit.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
                          std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
                          const Draws& draws) {
@@ -2789,7 +2827,7 @@ struct DeepSeekV41Core::Impl {
                     r.stop_rewind = true;
                 }
             }
-            finish(request, decision.finish_reason);
+            finish_committed(request, decision.finish_reason, committed);
             return accepted;
         }
         r.hold_wanted = committed && hold.has_value() && !r.words_fed;
@@ -2809,31 +2847,35 @@ struct DeepSeekV41Core::Impl {
             r.feed.insert(r.feed.end(), control.begin(), control.end());
         }
         if (r.cancelled.load(std::memory_order_acquire)) {
-            finish_now(request, FinishReason::Cancelled);
+            (void)r.output.preview_terminal(FinishReason::Cancelled);
+            push_events(r, r.output.commit_preview(), std::nullopt);
+            finish_committed(request, FinishReason::Cancelled, committed);
         }
         return accepted;
     }
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, room for
-    // the round in the context and the output, and no switch of sampling parameters pending (a
-    // reasoning block that has not closed yet when the request samples its answer differently).
+    // a draft in the context and the output (each proposer keeps to the room it has), and no switch
+    // of sampling parameters pending (a reasoning block that has not closed yet when the request
+    // samples its answer differently).
     [[nodiscard]] bool speculates(const Request& r) const {
         // A structured row speculates while its masks are cheap enough for the round to fill its
         // columns during the verification; otherwise it decodes plainly, a mask ahead.
         return drafts > 0 && (!r.constrained || r.mask_cost.speculates()) && r.feed.size() == 1 &&
-               r.position + drafts + 1 <= max_context &&
+               r.position + 2 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes while `decoding` requests decode at once. Each verified row routes to
-    // its own experts, so the rows a round adds cost more as requests join; Gemma 4's measurement of
-    // this on an RTX 3090 (two requests gain with one draft each and lose with three, four lose with
-    // one) sets the same bounds here, for context lookups and DSpine proposals alike.
-    // The DSpark drafter drafts for one request at a time.
-    [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
-        if (dspark_block != 0) { return decoding == 1 ? drafts : 0U; }
-        return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
+    // The drafts a round takes, of a proposer that drafts up to `widest`, while `decoding` requests
+    // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
+    // more as requests join; Gemma 4's measurement of this on an RTX 3090 (two requests gain with
+    // one draft each and lose with three, four lose with one) sets the same bounds here, for context
+    // lookups and DSpine proposals alike. The DSpark drafter drafts for one request at a time.
+    [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding,
+                                             std::uint32_t widest) const noexcept {
+        if (dspark_block != 0) { return decoding == 1 ? widest : 0U; }
+        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
@@ -2909,7 +2951,9 @@ struct DeepSeekV41Core::Impl {
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        const std::uint32_t steps = round_drafts(decoding);
+        // The drafter's drafts a round, and a context lookup's.
+        const std::uint32_t steps        = round_drafts(decoding, drafter_drafts);
+        const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->words_wanted) { keep_words_hold(*slot.request); }
             if (slot.request && slot.request->hold_wanted) { keep_hold(*slot.request); }
@@ -2932,10 +2976,17 @@ struct DeepSeekV41Core::Impl {
                 alone.push_back(request);
                 continue;
             }
-            if (steps > 0 && speculates(*request)) {
-                std::vector<TokenId> proposal(steps);
+            if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+                // DSpark proposes alone, a context lookup otherwise; the lookup keeps to the
+                // context's room.
+                const std::uint32_t room =
+                    dspark_block != 0
+                        ? std::min<std::uint32_t>(steps, max_context - request->position - 1)
+                        : std::min<std::uint32_t>(lookup_steps,
+                                                  max_context - request->position - 1);
+                std::vector<TokenId> proposal(room);
                 const std::uint32_t found =
-                    dspine && lookup_ngram == 0 ? 0 : propose(*request, steps, proposal.data());
+                    room != 0 ? propose(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -2943,7 +2994,7 @@ struct DeepSeekV41Core::Impl {
                     looked_up.push_back(dspark_block == 0 ? 1 : 0);
                     continue;
                 }
-                if (dspine) {
+                if (steps > 0 && dspine && request->position + steps + 1 <= max_context) {
                     drafting.push_back(request);
                     continue;
                 }
@@ -3412,6 +3463,10 @@ struct DeepSeekV41Core::Impl {
             r.position += kept[j];
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
+                // A request the round ended finishes on the session its slot keeps now.
+                if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
+                    finish(batch[j], *reason);
+                }
                 if (r.words_rewind) { complete_words_rewind(r); }
                 check_capacity(batch[j]);
             } catch (...) {
@@ -3574,8 +3629,7 @@ GenerationResult DeepSeekV41Core::Submission::wait(OutputSink* sink,
 DeepSeekV41Core::DeepSeekV41Core(DeepSeekV41Instance& instance, DeviceContext& device,
                        const EngineOptions& options)
     : impl_(std::make_unique<Impl>(instance, device, options)) {
-    if (options.max_concurrency == 0 || options.max_pending_requests == 0 ||
-        options.pending_timeout_ms == 0) {
+    if (options.max_concurrency == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine core bounds are invalid");
     }
 }

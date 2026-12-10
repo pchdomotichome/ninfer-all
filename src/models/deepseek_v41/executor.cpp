@@ -5,6 +5,7 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/image_blocks.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
 #include "core/tensor_parallel.h"
@@ -343,6 +344,8 @@ struct Executor::Impl {
     // A prompt chunk attends over a staging ring of the window before it and the chunk itself,
     // which every block and sequence shares in turn.
     int prefill_ring = 0;
+    // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
+    std::uint32_t verify_drafts = 0;
     DeviceBuffer staging;
     // Beside an elastic expert cache, the compressed caches grow as far as the sequences reach.
     bool growing = false;
@@ -384,6 +387,7 @@ struct Executor::Impl {
     DeviceBuffer group_routes;
     std::vector<std::size_t> group_routes_at;
     std::vector<std::uint32_t> positions;
+    ImageFloors image_floors;
     // The prefill tail (ExecutorOptions::prefill_tail): the first decoder block, the rows before a
     // position that decide the decoder blocks' state there (exact_rows), the rows a prompt call
     // runs before its kept state (tail_rows, 0: every row) and the rows after which a run's state
@@ -532,9 +536,11 @@ struct Executor::Impl {
             set_expert_ranges(split_by_room ? std::vector<double>(device.size(), 1.0)
                                             : options.expert_split);
         }
-        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
+        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
+            options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("deepseek_v41 executor: at most 7 drafts a round");
         }
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
         stream              = device.stream;
         sms                 = device.multiprocessor_count();
         const int device_id = device.rank(0).device;
@@ -557,6 +563,7 @@ struct Executor::Impl {
         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
         prefill_ring          = int(round_up(std::size_t(window) + options.prefill_chunk, 256));
         positions.assign(options.sequences, 0);
+        image_floors.assign(options.sequences);
         histories.assign(options.sequences, {});
         verified.assign(options.sequences, {});
         const auto& w = model.weights();
@@ -805,6 +812,10 @@ struct Executor::Impl {
         allocate_expert_peers();
         if (split_by_room) { size_expert_ranges(); }
         if (!model.expert_banks().empty()) { plan_delivery(); }
+        // Last, when the host experts have their memory. Disk experts keep the page cache.
+        if (engram && model.expert_residency() != ExpertResidency::Disk) {
+            (void)engram->warm(qwen4_exp::NgramTableReader::kWarmReserve);
+        }
     }
 
     // ---- A DSpine drafter ----------------------------------------------------------------------
@@ -2011,7 +2022,7 @@ struct Executor::Impl {
         return std::max<int>(
             std::min<int>(int(options.sequences), ops::kMaximumDecodeRows),
             std::min<int>(gguf::kMaxVectorColumns,
-                          int(options.sequences) * (int(options.draft_tokens) + 1)));
+                          int(options.sequences) * (int(verify_drafts) + 1)));
     }
 
     // Proposals of a DSpine drafter for up to eight sequences at once; a decode step of more rows
@@ -4269,7 +4280,7 @@ struct Executor::Impl {
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}) {
         const int n = int(sequences.size());
-        if (options.draft_tokens == 0 || n <= 0 ||
+        if (verify_drafts == 0 || n <= 0 ||
             (widths.empty() && tokens.size() % sequences.size() != 0) ||
             (!widths.empty() && widths.size() != sequences.size())) {
             throw std::invalid_argument("deepseek_v41 verify: invalid call");
@@ -4278,7 +4289,7 @@ struct Executor::Impl {
         if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
         int rows = 0;
         for (const std::uint32_t w : row_widths) {
-            if (w < 1 || w > options.draft_tokens + 1) {
+            if (w < 1 || w > verify_drafts + 1) {
                 throw std::invalid_argument("deepseek_v41 verify: invalid width");
             }
             rows += int(w);
@@ -4499,8 +4510,8 @@ struct Executor::Impl {
         const std::uint32_t batches = std::min<std::uint32_t>(options.sequences, 8);
         // A verification's graph is keyed by its rows: one (sequences, width) shape for each.
         std::vector<std::pair<std::uint32_t, std::uint32_t>> rounds;
-        for (std::uint32_t rows = 1; options.draft_tokens > 0 && rows <= 8; ++rows) {
-            for (std::uint32_t w = std::min(options.draft_tokens + 1, rows); w >= 1; --w) {
+        for (std::uint32_t rows = 1; verify_drafts > 0 && rows <= 8; ++rows) {
+            for (std::uint32_t w = std::min(verify_drafts + 1, rows); w >= 1; --w) {
                 if (rows % w == 0 && rows / w <= batches) {
                     rounds.emplace_back(rows / w, w);
                     break;
@@ -4558,6 +4569,7 @@ struct Executor::Impl {
 
     void reset_state(std::uint32_t sequence) {
         positions.at(sequence) = 0;
+        image_floors.lower(sequence, 0);
         histories.at(sequence) = {};
         verified.at(sequence).clear();
         reset_decoder(sequence);
@@ -4565,20 +4577,36 @@ struct Executor::Impl {
 
     // ---- Snapshots and images ----------------------------------------------------------------------
 
-    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+    // The blocks an image at `position` starts with: none where a block would end inside a row.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        const bool rows = std::ranges::all_of(layers, [](const LayerPlan& p) {
+            return !p.kv_source || kImageBlockTokens % std::uint32_t(p.ratio) == 0;
+        });
+        return options.image_blocks && rows ? whole_image_blocks(position) : 0;
+    }
+
+    // The compressed rows of `tokens` positions.
+    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const {
         std::uint64_t bytes = 0;
-        for (const auto& [unused, n] : state(0, false)) { bytes += n; }
         for (const LayerPlan& p : layers) {
             if (!p.kv_source) { continue; }
-            bytes += std::uint64_t(position / std::uint32_t(p.ratio)) * kCompressedRowBytes;
+            bytes += std::uint64_t(tokens / std::uint32_t(p.ratio)) * kCompressedRowBytes;
         }
+        return bytes;
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        std::uint64_t bytes = full_bytes(position);
+        for (const auto& [unused, n] : state(0, false)) { bytes += n; }
         return bytes + (spine ? spine->image_bytes(position) : 0);
     }
 
-    // Copies a sequence's image between the device and the host pages: its rings and tails (from
-    // or to its checkpoint with `checkpoint`), then the compressed rows below `position`.
+    // Copies a sequence's image between the device and the host pages from page `first_page` on:
+    // its blocks, its rings and tails (from or to its checkpoint with `checkpoint`), then the
+    // compressed rows past the blocks below `position`.
     void copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
-                    std::size_t page_bytes, bool save, bool checkpoint) {
+                    std::size_t page_bytes, bool save, bool checkpoint,
+                    std::size_t first_page = 0) {
         if (page_bytes == 0 || pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("deepseek_v41 image: pages do not hold the image");
         }
@@ -4587,7 +4615,9 @@ struct Executor::Impl {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                if (save) {
+                if (at / page_bytes < first_page) {
+                    // held already
+                } else if (save) {
                     CUDA_CHECK(cudaMemcpyAsync(host, device_bytes, in_page, cudaMemcpyDeviceToHost, stream));
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(device_bytes, host, in_page, cudaMemcpyHostToDevice, stream));
@@ -4597,23 +4627,35 @@ struct Executor::Impl {
                 at += in_page;
             }
         };
-        for (const auto& [device_state, bytes] : state(sequence, checkpoint)) { copy(device_state, bytes); }
-        for (const LayerPlan& p : layers) {
-            if (!p.kv_source) { continue; }
-            const std::size_t rows = position / std::uint32_t(p.ratio);
-            for (const KvArea* area : {&p.latents, &p.keys, &p.key_scales}) {
-                copy(static_cast<std::uint8_t*>(area->p) + std::size_t(sequence) * area->row_bytes,
-                     rows * area->entry_bytes);
+        const auto compressed = [&](std::uint32_t begin, std::uint32_t end) {
+            for (const LayerPlan& p : layers) {
+                if (!p.kv_source) { continue; }
+                const std::size_t first = begin / std::uint32_t(p.ratio);
+                const std::size_t rows  = end / std::uint32_t(p.ratio) - first;
+                for (const KvArea* area : {&p.latents, &p.keys, &p.key_scales}) {
+                    copy(static_cast<std::uint8_t*>(area->p) +
+                             std::size_t(sequence) * area->row_bytes + first * area->entry_bytes,
+                         rows * area->entry_bytes);
+                }
             }
+        };
+        const std::uint32_t whole = image_blocks(position) * kImageBlockTokens;
+        for (std::uint32_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            compressed(begin, begin + kImageBlockTokens);
         }
+        for (const auto& [device_state, bytes] : state(sequence, checkpoint)) {
+            copy(device_state, bytes);
+        }
+        compressed(whole, position);
         if (spine) { spine->copy_image(spine->lane(sequence, checkpoint ? 1 : 0), position, copy); }
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes) {
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
         if (at == nullptr) { require_resumable(sequence, "save_image"); }
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
-        copy_image(sequence, position, pages, page_bytes, true, at != nullptr);
+        copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
         return {position, at != nullptr ? at->history : histories.at(sequence),
                 at != nullptr ? at->loop_cd_off : loop_cd_off.at(sequence) != 0};
     }
@@ -4626,6 +4668,7 @@ struct Executor::Impl {
         back(sequence, image.position);
         copy_image(sequence, image.position, pages, page_bytes, false, false);
         positions.at(sequence) = image.position;
+        image_floors.loaded(sequence);
         histories.at(sequence) = image.history;
         verified.at(sequence).clear();
         reset_decoder(sequence);
@@ -4645,6 +4688,7 @@ struct Executor::Impl {
         if (!options.checkpoints) { throw std::logic_error("deepseek_v41: an executor without checkpoints"); }
         copy_state(sequence, false, true);
         positions[sequence] = from.position;
+        image_floors.lower(sequence, from.position);
         histories[sequence] = from.history;
         verified[sequence].clear();
         reset_decoder(sequence); // a snapshot holds a complete state
@@ -4664,6 +4708,7 @@ struct Executor::Impl {
         if (hold_bytes == 0) { throw std::logic_error("deepseek_v41: an executor without checkpoints"); }
         copy_hold_state(sequence, false);
         positions[sequence] = from.position;
+        image_floors.lower(sequence, from.position);
         histories[sequence] = from.history;
         verified[sequence].clear();
         reset_decoder(sequence);
@@ -4697,8 +4742,17 @@ ExecutorMemory Executor::memory() const noexcept {
 std::uint64_t Executor::image_bytes(std::uint32_t position) const { return impl_->image_bytes(position); }
 
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
-    return impl_->save_image(sequence, at, pages, page_bytes);
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+}
+
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
@@ -4827,6 +4881,8 @@ Tensor Executor::logits(std::uint32_t rows) const {
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
 std::uint32_t Executor::dspark_block() const noexcept {
     return impl_->drafter ? std::uint32_t(impl_->drafter->block) : 0;

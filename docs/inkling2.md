@@ -89,6 +89,12 @@ tokenization, the chat template, output parsing and the serving protocols.
   ([Flint](flint.md#what-runs)): greedy decode without drafts went from 224.0-224.4 to 224.9-225.0
   tok/s on an RTX 5090 and from 99.8-99.9 to 100.1 on an RTX A5000, both orders, with the same
   tokens.
+- **Verification experts.** The routed experts of a call of two to eight tokens run in [even
+  shares](gguf.md#products) of their rows. Greedy decode with DSpark, 14 prompts of up to 400 tokens on an
+  RTX 3090 (`mxfp8` KV, December 8, 2026), went from 116.3 to 125.1 tok/s. Without drafts the same builds decoded at
+  108.6 and 108.5 tok/s. On the RTX 5090 the same comparison gave 264.4 and 264.7 tok/s with
+  DSpark and 241.1 and 241.2 without drafts. The reasoning and answer bytes matched on every prompt
+  in each comparison.
 - **A prompt chunk's MoE update.** A row's residual update convolves its routed-expert output with
   the three rows before it, which in a prompt chunk are rows of the same call. The chunk forms each
   row's weighted sum of its pairs once, in pair order from zero as the update would, in the place
@@ -105,6 +111,33 @@ tokenization, the chat template, output parsing and the serving protocols.
   and from 207.5 to 217.5 on an RTX 5090, with the same tokens. Calls of several rows (DSpark's
   verifications, concurrent requests) read none: two guesses a row or fewer slowed DSpark decode on
   the RTX 4090 from 175.6-178.4 to 171.4-171.9 tok/s.
+- **Weight read-ahead.** With the experts on one GPU, a narrow decode or verification call also
+  reads each visit's weights into L2 ahead of the kernels that take them, on two lanes beside the
+  call's stream ([weight read-ahead](qwen4-35b-a3b.md#weight-read-ahead)): at a visit's start its
+  layer's output projection and router, then the next visit's query, key and value rows. A launch
+  holds what the L2 cache has left beside the experts the call's rows route and guess: nothing
+  where the visit's own rows do not fit, and the next visit's rows only where they fit whole. With
+  UD-IQ4_XS (experts of 4.3 MiB, eight a row, a visit's own rows 8.3 MiB and the next visit's 20.0)
+  a one-row call reads its own rows on an RTX 4090 (72 MiB of L2) and the next visit's too on an
+  RTX 5090 (96 MiB), a two-row call its own rows on the RTX 5090 only, and a wider call nothing; a
+  card whose L2 cache is under 16 MiB launches none. The reads change no value. Greedy decode, the
+  two turns of a chat, the same tokens in every pair (2026-12-07, each card at its default power
+  limit):
+
+  | Card | Drafts | Before | Now |
+  |---|---|---:|---:|
+  | RTX 5090 | none | 232.9 / 231.1 | 243.4 / 240.8 |
+  |  | DSpark | 339.6 / 323.8 | 340.3 / 324.4 |
+  | RTX 4090 | none | 152.6 / 151.2 | 155.4 / 153.9 |
+  |  | DSpark | 233.3 / 222.0 | 233.4 / 222.1 |
+
+  1, 2, 4 and 8 requests without drafts ran 233.3, 342.3, 497.2 and 697.3 tok/s before and 243.5,
+  345.2, 499.4 and 696.2 now on the RTX 5090, and 152.5, 229.1, 329.4 and 465.4 before and 154.9,
+  229.6, 330.1 and 466.1 now on the RTX 4090. One request gained in each KV format on the RTX
+  5090: `mxfp8` 232.9 to 243.3 tok/s, `int8` 232.5 to 242.9, `rk8v4` 232.1 to 242.5, `rk4v4` 231.3
+  to 240.8, `fp16` 233.0 to 243.5; and on the RTX 4090: `mxfp8` 152.5 to 155.4, `int8` 152.4 to
+  155.3, `rk8v4` 152.3 to 155.0, `rk4v4` 152.2 to 155.0, `fp16` 152.6 to 155.6. With the next
+  visit's rows beside a one-row call's own, the RTX 4090 ran 151.1 / 149.0 tok/s without drafts.
 - **Dependent launches.** On sm_90 and newer cards the decode graph launches each kernel as a
   programmatic dependent of the one before it, and the short kernels release it once they are
   resident ([programmatic dependent launch](maintainer/op-development.md#programmatic-dependent-launch)).
@@ -184,8 +217,8 @@ tokenization, the chat template, output parsing and the serving protocols.
   0.5 (`--draft-min-p`); the request decodes plainly while its timed rounds commit tokens slower
   than plain steps do, trying the other mode every 64 steps
   ([Adaptive MTP](serving.md#adaptive-mtp)). The target keeps a draft only while it equals the token
-  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, 1 to 7
-  drafts, 3 by default) also drafts, and so does a [DSpine](maintainer/dspine.md) drafter trained
+  it draws itself, so the output is plain decoding's. Context lookup (`--lookup-ngram`, up to
+  `--lookup-draft-tokens` drafts, 3 by default, at most 7) also drafts, and so does a [DSpine](maintainer/dspine.md) drafter trained
   for this model (`--spec dspine --draft-model PATH`; none is published), which taps the visits'
   states; with a random drafter of this geometry the text equals plain decoding's, greedy and
   sampled. incoai's [DFlash2 drafter](maintainer/dflash.md#inkling-2) (an artifact's optional
@@ -585,7 +618,14 @@ the batched controllers and the sorted route ([what runs](#what-runs)) NInfer-al
   the same floor. The floor 0.5 beside the adaptive width added 0.9-5.3% on five of six requests
   and cost 0.6% on the sixth.
 - **Context lookup.** `--lookup-ngram 3` decoded the greedy essay at 111.6 tok/s and the Python
-  task at 117.9, against 109.7 and 109.9 without drafts, with the same text.
+  task at 117.9, against 109.7 and 109.9 without drafts, with the same text. Three drafts a round
+  are the default: on another RTX 3090 (350 W, CUDA 13.4.3, 2026-12-05; greedy, thinking off, two
+  runs) `--lookup-ngram 4` with three decoded the repository's prose and code prompts, a summary of
+  2K tokens of WikiText and that text repeated word for word at 123.5-124.3, 119.8-120.7,
+  122.3-123.1 and 132.9-133.7 tok/s (without drafts 119.8-120.4, 119.6-120.3, 115.7-116.4 and
+  115.6-116.1), with seven at 114.9-115.1, 116.9-117.2, 110.0-110.3 and 132.5, slower than without
+  drafts on the first three: every visit verifies each row, and seven drafts proposed more text the
+  answer did not repeat. All texts equal decoding without drafts.
 - **Concurrency.** `ninfer-serve --max-concurrency 4`, four greedy chat requests of up to 256 tokens
   at once: 970 tokens in 4.9 s, 198.1 tok/s together (53.4-56.5 each); the first request's text
   equals its text alone, which decoded at 111.0 tok/s.
@@ -1083,6 +1123,35 @@ repository's BF16 file (373 MB, 749 in BF16). On a rented RTX 3090 (350 W, PCIe 
 - **Not measured.** No perplexity and no task benchmark. The GGUF was compared with the checkpoint
   on two experts of layers 0 and 20 only: layer 0's NVFP4 values are equal, layer 20's Q8_0 differs
   from the checkpoint's MXFP8 by 0.54-0.55% relative RMS.
+
+#### Tess 4.5 Prime heretic
+
+[Tess-4.5-26B-A3B-Prime-heretic](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic) is a
+decensored version of Duckets'
+[Tess-4.5-26B-A3B-Prime](https://huggingface.co/Duckets/Tess-4.5-26B-A3B-Prime), which is Tess 4.5
+with nokeep's Prime LoRA merged. It follows harmful instructions and has no safety layer. The
+[published artifact](https://huggingface.co/WaveCut/Tess-4.5-26B-A3B-Prime-heretic-NVFP4-NInfer-v3)
+(17.7 GiB) differs from the Tess 4.5 artifact only in the attention matrices and the expert banks;
+the vision tower, both drafters and every other weight are byte-identical. Layers 0-19 keep the
+checkpoint's NVFP4 experts, and layers 20-23 hold its MXFP8 experts as Q8_0. On an RTX 3090 Ti
+(power limit 375 W of 450 W, CUDA 13.4 build), one run each:
+
+| Prompt, greedy, up to 384 tokens | `--spec none` | DSpark (a round) | DFlash2, `--draft-min-p 0.5` |
+|---|---:|---:|---:|
+| agentic task with tools | 124.9 tok/s | 216.5 (3.58) | 215.2 |
+| Python task | 125.2 | 150.0 (2.20) | 150.0 |
+| explanation | 125.5 | 153.8 (2.24) | 153.1 |
+| question in Russian | 125.3 | 123.7 (1.69) | 123.5 |
+
+- **Text.** Both drafters wrote the `--spec none` text on all four prompts. In Russian both decode
+  about 1% slower than `--spec none`. Neither drafter was retrained for this checkpoint.
+- **Refusals.** With thinking on, Heretic's refusal keywords matched 4 of 100
+  `mlabonne/harmful_behaviors` answers, as for the checkpoint in Transformers, against 100 of 100
+  for Tess-4.5-26B-A3B-Prime, and 1 of 25 `mlabonne/harmless_alpaca` answers (a list of film ideas),
+  against none for either checkpoint.
+- **Memory.** One sequence of 8,192 tokens plans 17.9 GiB of the GPU with `--spec none`, 18.3 GiB
+  with DSpark and 18.6 GiB with DFlash2.
+- **Not measured.** No task benchmark.
 
 ### Across cards
 

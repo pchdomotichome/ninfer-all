@@ -5,6 +5,7 @@
 #include "core/device_wait.h"
 #include "core/expert_parallel.h"
 #include "core/growable_region.h"
+#include "core/image_blocks.h"
 #include "core/pdl_scope.h"
 #include "core/pinned_memory.h"
 #include "core/qtype.h"
@@ -17,6 +18,7 @@
 #include "models/inkling2/kernels.h"
 #include "models/inkling2/kv_planes.h"
 #include "models/inkling2/vision.h"
+#include "models/weight_read_ahead.h"
 #include "ninfer/ops/batch_rows.h"
 #include "ninfer/ops/linear.h"
 #include "ninfer/ops/linear_policy.h"
@@ -264,6 +266,8 @@ struct Executor::Impl {
     int hidden = 0, query_heads = 0, kv_heads = 0, vocab = 0, window = 0, ring = 0,
         global_slots = 0, prefill_ring = 0;
     int kvd = 0, slot_floats = 0; // K's (and V's) width, a history slot's floats
+    // The most drafts a verification takes per sequence: the drafter's or a context lookup's.
+    std::uint32_t verify_drafts = 0;
     float eps = 1e-6f;
     KvFormat kvfmt; // the caches' storage: F16, or the quantized full-attention visits of rk8v4/rk4v4
     DeviceBuffer staging_k, staging_v;
@@ -308,6 +312,11 @@ struct Executor::Impl {
     cudaStream_t guess_stream = nullptr;
     cudaEvent_t guess_fork = nullptr, guess_done = nullptr;
     DeviceBuffer guess_logits, guess_ids;
+    // A narrow decode call reads each visit's weights into the L2 cache ahead of the kernels that
+    // take them (models/weight_read_ahead.h), as many as the cache holds beside the visit's
+    // experts (ahead_room). Null with host or disk experts, with expert parallelism, and on a
+    // device whose L2 cache is too small for it.
+    std::unique_ptr<models::WeightReadAhead> ahead;
 
     struct ExpertPeer {
         cudaStream_t stream = nullptr;
@@ -334,6 +343,7 @@ struct Executor::Impl {
     // The position at which each sequence's rings last came whole from a prompt, a checkpoint or
     // an image (rewind()).
     std::vector<std::uint32_t> ring_floor;
+    ImageFloors image_floors;
     DeviceBuffer d_tokens, d_positions, d_sequences, d_starts;
     std::unique_ptr<PinnedHostBuffer> h_staging;
     std::unique_ptr<CudaCompletionEvent> staged;
@@ -365,9 +375,11 @@ struct Executor::Impl {
             throw std::invalid_argument("Inkling 2 runs on one device, or divides its experts over "
                                         "several");
         }
-        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
+        if (options.draft_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1 ||
+            options.lookup_tokens > std::uint32_t(gguf::kMaxVectorColumns) - 1) {
             throw std::invalid_argument("inkling2 executor: at most 7 drafts a round");
         }
+        verify_drafts = std::max(options.draft_tokens, options.lookup_tokens);
         if (options.dspark &&
             (!model.dspark() || options.dspine || options.dflash2 || options.draft_tokens == 0 ||
              options.draft_tokens + 1 > model.dspark_config()->block_size)) {
@@ -409,7 +421,7 @@ struct Executor::Impl {
         if (int(config.head_dim) != kD || int(config.conv_taps) != kTaps) {
             throw std::invalid_argument("inkling2 executor: heads of 128 values and 4 taps");
         }
-        if (options.draft_tokens + 3 >= std::uint32_t(kR)) {
+        if (verify_drafts + 3 >= std::uint32_t(kR)) {
             throw std::invalid_argument("inkling2 executor: drafts beyond the histories");
         }
         options.prefill_chunk = std::min<std::uint32_t>(options.prefill_chunk, 4096);
@@ -421,6 +433,7 @@ struct Executor::Impl {
         global_slots = int(round_up(options.max_context + 1, 256));
         positions.assign(options.sequences, 0);
         ring_floor.assign(options.sequences, 0);
+        image_floors.assign(options.sequences);
         const auto& w  = model.weights();
         embedding      = native_weight(model.weight(w.token_embedding).view);
         head           = matrix(model, {w.output_head});
@@ -598,11 +611,12 @@ struct Executor::Impl {
         // 10.5, 14.8 and 20.3 on an RTX 5090. Volta's SIMT kernel keeps 16.
         const int sms = device.multiprocessor_count();
         const int kv_divisor = std::max(1, kv_heads);
-        const bool volta =
-            ops::kBuildVolta && ops::device_tier(device.rank(0).device) == ops::DeviceTier::Volta;
-        decode_splits_full = volta ? std::clamp((32 * sms + kv_divisor - 1) / kv_divisor, 1, 512)
-                                   : std::clamp(2 * sms / kv_divisor, 1, 512);
-        decode_splits_sliding = volta ? 16 : kernels::window_decode_splits(sms, kv_heads, window);
+        const bool pre_turing = ops::kBuildPreTuring &&
+                                (ops::device_tier(device.rank(0).device) == ops::DeviceTier::Volta ||
+                                 ops::device_tier(device.rank(0).device) == ops::DeviceTier::Pascal);
+        decode_splits_full = pre_turing ? std::clamp((32 * sms + kv_divisor - 1) / kv_divisor, 1, 512)
+                                        : std::clamp(2 * sms / kv_divisor, 1, 512);
+        decode_splits_sliding = pre_turing ? 16 : kernels::window_decode_splits(sms, kv_heads, window);
         // Visit-by-visit prompt spans with host or disk experts (forward_span), unless a drafter
         // keeps a chunk's taps or a visit stores into another's caches (--loop-kv: a chunk's
         // earlier pass reads keys a later pass of the chunk before it writes).
@@ -678,6 +692,58 @@ struct Executor::Impl {
         allocate_expert_peers();
         if (!model.expert_banks().empty()) { plan_delivery(); }
         plan_guess();
+        plan_ahead();
+    }
+
+    // The weight read-ahead of narrow decode calls over GGUF rows, with device experts on one
+    // device. An RTX 3090's L2 cache admits no launch (ops::weight_read_ahead_budget).
+    void plan_ahead() {
+        if (model.expert_residency() != ExpertResidency::Device || model.expert_parallel() ||
+            bf16_rows) {
+            return;
+        }
+        ahead = std::make_unique<models::WeightReadAhead>();
+        if (!ahead->active()) { ahead.reset(); }
+    }
+
+    // The L2 bytes a call of `rows` rows leaves the lanes in a visit of layer `p`: the cache less
+    // the experts its rows route and those it guesses (`guessed`), which the visit streams while
+    // the lanes' bytes wait for their kernels. Inkling 2 Mini (UD-IQ4_XS: experts of 4.3 MiB in 20
+    // of 24 layers, a visit's output projection and router 8.3 MiB, the next visit's query, key
+    // and value rows 20.0 MiB more), one request without drafts, a launch capped at
+    //
+    //   RTX 4090, 72 MiB of L2, 20.7 MiB left   20 MiB 155.5 tok/s, 24 MiB 152.5, 32 MiB 151.2;
+    //                                           152.6 without the lanes
+    //   RTX 5090, 96 MiB of L2, 40.5 MiB left   12 MiB 236.2 tok/s, 24 MiB 242.0, 36 MiB 243.2;
+    //                                           232.9 without the lanes
+    [[nodiscard]] std::int64_t ahead_room(const LayerPlan& p, int rows, bool guessed) const {
+        const std::int64_t expert =
+            2 * std::int64_t(config.moe_intermediate_size) * p.gate_up_row_bytes +
+            std::int64_t(hidden) * p.down_row_bytes;
+        const std::int64_t experts =
+            std::int64_t(rows) * config.top_k_experts + (guessed ? guess_budget : 0);
+        return ahead->budget() - experts * expert;
+    }
+
+    // Visit v's launch, at its start, in a call of `rows` rows: its layer's output projection and
+    // router, then the next visit's query, key and value rows where the room holds them too.
+    // Nothing where it does not hold the visit's own.
+    void read_weights_ahead(std::size_t v, int rows, bool guessed) {
+        const LayerPlan& p      = layers[visits[v].layer];
+        const std::int64_t room = ahead_room(p, rows, guessed);
+        models::WeightSpans spans;
+        spans.add(p.output);
+        spans.add(p.router, std::int64_t(config.num_experts) * hidden * 4);
+        if (spans.bytes() > room) { return; }
+        if (v + 1 < main_visits) {
+            const LayerPlan& n = layers[visits[v + 1].layer];
+            models::WeightSpans next;
+            for (const Weight& w : n.query) { next.add(w); }
+            next.add(n.key);
+            next.add(n.value);
+            if (spans.bytes() + next.bytes() <= room) { spans.add(next); }
+        }
+        ahead->launch(spans, stream);
     }
 
     void plan_guess() {
@@ -1861,7 +1927,7 @@ struct Executor::Impl {
     // ops::kMaximumDecodeRows), a verification of up to kMaxVectorColumns.
     [[nodiscard]] int decode_rows() const {
         return std::max<int>(std::min<int>(int(options.sequences), ops::kMaximumDecodeRows),
-                             std::min<int>(gguf::kMaxVectorColumns, int(options.draft_tokens) + 1));
+                             std::min<int>(gguf::kMaxVectorColumns, int(verify_drafts) + 1));
     }
 
     // Proposals of a block drafter for up to eight sequences at once; a decode step of more rows
@@ -3835,7 +3901,9 @@ struct Executor::Impl {
         place_call(c, [&](std::size_t bytes) { return workspace->alloc_bytes(bytes).data; });
         embed(c, images);
         c.guess = guess_budget > 0 && c.t == 1 && !c.chunk && c.q8;
+        const bool ahead_call = ahead != nullptr && !c.chunk && c.q8;
         for (std::size_t v = 0; v < main_visits; ++v) {
+            if (ahead_call) { read_weights_ahead(v, c.t, c.guess); }
             visit(c, v);
             if (spine) {
                 store_tap(spine_tap_after[v], c.states.buffers[c.states.cur], tap_first, tap_rows);
@@ -3848,6 +3916,7 @@ struct Executor::Impl {
             }
         }
         join_guesses(c);
+        if (ahead_call) { ahead->join(stream); }
         if (spark && c.pieces.empty()) {
             spark_inject(c);
         } else if (spark) {
@@ -3950,7 +4019,7 @@ struct Executor::Impl {
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {}) {
         const int n = int(sequences.size());
-        if (options.draft_tokens == 0 || n <= 0 ||
+        if (verify_drafts == 0 || n <= 0 ||
             (widths.empty() && tokens.size() % sequences.size() != 0) ||
             (!widths.empty() && widths.size() != sequences.size())) {
             throw std::invalid_argument("inkling2 verify: invalid call");
@@ -3959,7 +4028,7 @@ struct Executor::Impl {
         if (row_widths.empty()) { row_widths.assign(n, std::uint32_t(tokens.size()) / n); }
         int rows = 0;
         for (const std::uint32_t w : row_widths) {
-            if (w < 1 || w > options.draft_tokens + 1) {
+            if (w < 1 || w > verify_drafts + 1) {
                 throw std::invalid_argument("inkling2 verify: invalid width");
             }
             rows += int(w);
@@ -4081,9 +4150,9 @@ struct Executor::Impl {
                 for (const std::uint32_t s : sequences) { positions[s] = 0; }
             }
         }
-        if (options.draft_tokens > 0) {
+        if (verify_drafts > 0) {
             const std::uint32_t s = 0;
-            std::vector<std::int32_t> row(options.draft_tokens + 1, 2);
+            std::vector<std::int32_t> row(verify_drafts + 1, 2);
             for (int pass = 0; pass < 2; ++pass) {
                 verify({&s, 1}, row);
                 const std::uint32_t one = 1;
@@ -4161,26 +4230,40 @@ struct Executor::Impl {
                                    cudaMemcpyDeviceToDevice, stream));
     }
 
-    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
-        std::uint64_t bytes = sequence_history_bytes();
+    // The blocks an image at `position` starts with.
+    [[nodiscard]] std::uint32_t image_blocks(std::uint32_t position) const noexcept {
+        return options.image_blocks ? whole_image_blocks(position) : 0;
+    }
+
+    // The full-attention visits' rows of `tokens` positions.
+    [[nodiscard]] std::uint64_t full_bytes(std::uint32_t tokens) const {
+        std::uint64_t bytes = 0;
         for (const VisitPlan* p : cache_plans()) {
             if (p->full && p->k_codes.p != nullptr) {
-                // A quantized visit's planes: per head, `position` slots of codes and scales.
+                // A quantized visit's planes: per head, `tokens` slots of codes and scales.
                 for (const KvArea* area : {&p->k_codes, &p->k_scales, &p->v_codes, &p->v_scales}) {
-                    bytes += std::uint64_t(kv_heads) * position * area->position_bytes;
+                    bytes += std::uint64_t(kv_heads) * tokens * area->position_bytes;
                 }
             } else if (p->full) {
-                bytes += 2 * std::uint64_t(kv_heads) * position * kD * sizeof(__half);
-            } else {
-                for (const auto& r : ring_buffers(*p, 0)) { bytes += r.second; }
+                bytes += 2 * std::uint64_t(kv_heads) * tokens * kD * sizeof(__half);
             }
+        }
+        return bytes;
+    }
+
+    [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const {
+        std::uint64_t bytes = sequence_history_bytes() + full_bytes(position);
+        for (const VisitPlan* p : cache_plans()) {
+            if (p->full) { continue; }
+            for (const auto& r : ring_buffers(*p, 0)) { bytes += r.second; }
         }
         if (spark) { bytes += spark_context_bytes(); }
         return bytes + (spine ? spine->image_bytes(position) : 0);
     }
 
     void copy_image(std::uint32_t sequence, std::uint32_t position, std::span<std::byte* const> pages,
-                    std::size_t page_bytes, bool save, bool checkpoint) {
+                    std::size_t page_bytes, bool save, bool checkpoint,
+                    std::size_t first_page = 0) {
         if (page_bytes == 0 || pages.size() < (image_bytes(position) + page_bytes - 1) / page_bytes) {
             throw std::invalid_argument("inkling2 image: pages do not hold the image");
         }
@@ -4189,7 +4272,9 @@ struct Executor::Impl {
             while (bytes > 0) {
                 const std::size_t in_page = std::min(bytes, page_bytes - at % page_bytes);
                 std::byte* host           = pages[at / page_bytes] + at % page_bytes;
-                if (save) {
+                if (at / page_bytes < first_page) {
+                    // held already
+                } else if (save) {
                     CUDA_CHECK(cudaMemcpyAsync(host, device, in_page, cudaMemcpyDeviceToHost, stream));
                 } else {
                     CUDA_CHECK(cudaMemcpyAsync(device, host, in_page, cudaMemcpyHostToDevice, stream));
@@ -4200,26 +4285,37 @@ struct Executor::Impl {
             }
         };
         const std::size_t head_bytes = std::size_t(global_slots) * kD * sizeof(__half);
+        // Each head's positions [begin, end) of a full-attention visit.
+        const auto full = [&](const VisitPlan& p, std::size_t begin, std::size_t end) {
+            if (p.k_codes.p != nullptr) {
+                for (const KvArea* area : {&p.k_codes, &p.k_scales, &p.v_codes, &p.v_scales}) {
+                    auto* base = static_cast<std::uint8_t*>(area->p) +
+                                 sequence * area->row_bytes * kv_heads +
+                                 begin * area->position_bytes;
+                    for (int h = 0; h < kv_heads; ++h) {
+                        copy(base + h * area->row_bytes, (end - begin) * area->position_bytes);
+                    }
+                }
+                return;
+            }
+            const std::size_t row = kD * sizeof(__half);
+            for (const KvArea* area : {&p.k, &p.v}) {
+                auto* base = static_cast<std::uint8_t*>(area->p) +
+                             sequence * head_bytes * kv_heads + begin * row;
+                for (int h = 0; h < kv_heads; ++h) {
+                    copy(base + h * head_bytes, (end - begin) * row);
+                }
+            }
+        };
+        const std::size_t whole = std::size_t(image_blocks(position)) * kImageBlockTokens;
+        for (std::size_t begin = 0; begin < whole; begin += kImageBlockTokens) {
+            for (const VisitPlan* p : cache_plans()) {
+                if (p->full) { full(*p, begin, begin + kImageBlockTokens); }
+            }
+        }
         for (const VisitPlan* p : cache_plans()) {
             if (p->full) {
-                if (p->k_codes.p != nullptr) {
-                    for (const KvArea* area :
-                         {&p->k_codes, &p->k_scales, &p->v_codes, &p->v_scales}) {
-                        auto* base = static_cast<std::uint8_t*>(area->p) +
-                                     sequence * area->row_bytes * kv_heads;
-                        for (int h = 0; h < kv_heads; ++h) {
-                            copy(base + h * area->row_bytes,
-                                 std::size_t(position) * area->position_bytes);
-                        }
-                    }
-                    continue;
-                }
-                for (const KvArea* area : {&p->k, &p->v}) {
-                    auto* base = static_cast<std::uint8_t*>(area->p) + sequence * head_bytes * kv_heads;
-                    for (int h = 0; h < kv_heads; ++h) {
-                        copy(base + h * head_bytes, std::size_t(position) * kD * sizeof(__half));
-                    }
-                }
+                full(*p, whole, position);
                 continue;
             }
             const auto rings = ring_buffers(*p, sequence);
@@ -4243,9 +4339,10 @@ struct Executor::Impl {
     }
 
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes) {
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page) {
         const std::uint32_t position = at != nullptr ? at->position : positions.at(sequence);
-        copy_image(sequence, position, pages, page_bytes, true, at != nullptr);
+        copy_image(sequence, position, pages, page_bytes, true, at != nullptr, first_page);
         return {position};
     }
 
@@ -4257,6 +4354,7 @@ struct Executor::Impl {
         back(sequence, image.position);
         copy_image(sequence, image.position, pages, page_bytes, false, false);
         positions.at(sequence)  = image.position;
+        image_floors.loaded(sequence);
         ring_floor.at(sequence) = image.position;
     }
 
@@ -4268,6 +4366,7 @@ struct Executor::Impl {
     void restore(std::uint32_t sequence, const SequenceSnapshot& from) {
         copy_rings(sequence, false);
         positions[sequence]  = from.position;
+        image_floors.lower(sequence, from.position);
         ring_floor[sequence] = from.position;
     }
 
@@ -4276,7 +4375,7 @@ struct Executor::Impl {
     // hold beyond the convolutions' three earlier inputs and a round's drafts.
     std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const {
         if (position < ring_floor.at(sequence) || position > positions.at(sequence)) { return 0; }
-        const std::int64_t drafts = std::int64_t(options.draft_tokens);
+        const std::int64_t drafts = std::int64_t(verify_drafts);
         const std::int64_t slack  = std::min<std::int64_t>(std::int64_t(ring) - window - drafts,
                                                            kR - (kTaps - 1) - drafts);
         return slack > 0 ? std::uint32_t(slack) : 0;
@@ -4284,13 +4383,14 @@ struct Executor::Impl {
 
     bool rewind(std::uint32_t sequence, std::uint32_t tokens) {
         const std::uint32_t at = positions.at(sequence);
-        const std::int64_t drafts = std::int64_t(options.draft_tokens);
+        const std::int64_t drafts = std::int64_t(verify_drafts);
         const std::int64_t slack  = std::min<std::int64_t>(std::int64_t(ring) - window - drafts,
                                                            kR - (kTaps - 1) - drafts);
         if (tokens > at || at - tokens < ring_floor[sequence] || std::int64_t(tokens) > slack) {
             return false;
         }
         positions[sequence] = at - tokens;
+        image_floors.lower(sequence, at - tokens);
         return true;
     }
 };
@@ -4323,8 +4423,17 @@ std::uint64_t Executor::image_bytes(std::uint32_t position) const {
 }
 
 SequenceImage Executor::save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                                   std::span<std::byte* const> pages, std::size_t page_bytes) {
-    return impl_->save_image(sequence, at, pages, page_bytes);
+                                   std::span<std::byte* const> pages, std::size_t page_bytes,
+                                   std::size_t first_page) {
+    return impl_->save_image(sequence, at, pages, page_bytes, first_page);
+}
+
+std::uint64_t Executor::image_stable_bytes(std::uint32_t position) const {
+    return impl_->full_bytes(impl_->image_blocks(position) * kImageBlockTokens);
+}
+
+std::uint32_t Executor::take_image_floor(std::uint32_t sequence) {
+    return impl_->image_floors.take(sequence);
 }
 
 void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
@@ -4334,6 +4443,7 @@ void Executor::load_image(std::uint32_t sequence, const SequenceImage& image,
 
 void Executor::reset(std::uint32_t sequence) {
     impl_->positions.at(sequence)  = 0;
+    impl_->image_floors.lower(sequence, 0);
     impl_->ring_floor.at(sequence) = 0;
     impl_->release(sequence);
 }
@@ -4406,6 +4516,8 @@ Tensor Executor::logits(std::uint32_t rows) const {
 cudaStream_t Executor::head_stream() const noexcept { return impl_->stream; }
 
 std::uint32_t Executor::draft_tokens() const noexcept { return impl_->options.draft_tokens; }
+
+std::uint32_t Executor::verify_tokens() const noexcept { return impl_->verify_drafts; }
 
 void Executor::verify(std::span<const std::uint32_t> sequences,
                       std::span<const std::int32_t> tokens, std::span<const std::uint32_t> widths) {

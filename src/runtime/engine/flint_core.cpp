@@ -108,13 +108,16 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
         throw std::invalid_argument("Flint drafts with a DSpine drafter (--spec dspine "
                                     "--draft-model) or by context lookup (--lookup-ngram)");
     }
-    const std::uint32_t lookup_drafts =
-        speculative.lookup_ngram == 0 ? 0
-        : speculative.draft_tokens != 0 ? speculative.draft_tokens
-                                        : SpeculativeOptions::kAutomaticDraftTokens;
-    if (lookup_drafts > 7 || (dspine && (speculative.draft_tokens == 0 ||
-                                         speculative.draft_tokens > 7))) {
+    // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
+    // eight rows, the anchor and seven drafts.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Flint");
+    if (dspine && (speculative.draft_tokens == 0 || speculative.draft_tokens > 7)) {
         throw std::invalid_argument("Flint verifies 1 to 7 drafts a round (--draft-tokens)");
+    }
+    if (!dspine && speculative.draft_tokens != 0) {
+        throw std::invalid_argument("Flint: --draft-tokens sizes a DSpine drafter's rounds; a "
+                                    "context lookup's take --lookup-draft-tokens");
     }
     if ((speculative.draft_min_p.value_or(0.0F) != 0 && !dspine) ||
         speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_draft_tokens != 0 ||
@@ -199,10 +202,12 @@ ConstructedFlint construct_flint(const EngineOptions& options, DeviceContext& de
     frontend_phase.complete();
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::flint::ExecutorOptions executor;
+    executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
-    executor.draft_tokens  = dspine ? speculative.draft_tokens : lookup_drafts;
+    executor.draft_tokens  = dspine ? speculative.draft_tokens : 0;
+    executor.lookup_tokens = lookup_drafts;
     executor.dspine        = dspine;
     executor.expert_cache_bytes = options.expert_cache_bytes;
     executor.expert_dma_share   = hybrid.dma_share;
@@ -454,6 +459,10 @@ struct FlintCore::Request {
     // the sequence goes back to that many tokens after it.
     std::optional<std::size_t> hold_fed;
     bool stop_rewind = false;
+    // A speculative round ended the request (its output policy, or a cancellation): it finishes
+    // once the round has committed what its sequence keeps, so the session it reports is its
+    // slot's.
+    std::optional<FinishReason> finish_after_commit;
     // Banned words (bad_words) with rewinds: the tokens its sequence had read before the generated
     // token where a banned word's hold begins, and the purpose of the draw that took that token,
     // whose logits the slot's hold_logits keep. words_rewind: a rewind to that generated token
@@ -510,8 +519,13 @@ struct FlintCore::Impl {
     const std::uint32_t domain;
     const bool structured_output;
     const bool reuse_prefixes;
-    const std::uint32_t drafts;       // drafts a round; 0 without speculation
+    // The most drafts a round verifies per row, the drafter's or a context lookup's; 0 without
+    // speculation.
+    const std::uint32_t drafts;
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    // A context lookup's drafts a round (--lookup-draft-tokens) and the DSpine drafter's
+    // (--draft-tokens).
+    const std::uint32_t lookup_drafts, spine_drafts;
     const bool dspine;                // --spec dspine: the drafter proposes where no lookup does
     // --draft-min-p: a DSpine round verifies through its first draft at or below this probability.
     const float draft_floor;
@@ -539,7 +553,9 @@ struct FlintCore::Impl {
     // reuse after the copies before it.
     using Store = ContextImageStore<models::flint::SequenceImage>;
     Store store;
-    // The host images' budget bytes the host refused to pin at startup (pin_reserve).
+    // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
+    std::vector<Store::Lineage> lineages;
+    // The host images' budget bytes that could not be pinned at startup (pin_reserve).
     std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
     SessionSlots session;
@@ -590,8 +606,10 @@ struct FlintCore::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
-          reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
+          reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->verify_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          lookup_drafts(i.executor->options().lookup_tokens),
+          spine_drafts(i.executor->draft_tokens()),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
           diagnostics(options.diagnostic_observer),
@@ -604,7 +622,7 @@ struct FlintCore::Impl {
             // The host tier's budget, sized here once the weights are loaded when it is
             // automatic, and pinned now in whole pages.
             const ContextCacheOptions& cache = options.context_cache;
-            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U);
+            const ContextCacheOptions sized  = resolve_auto_host_cache_now(cache, 0U, device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
@@ -612,11 +630,17 @@ struct FlintCore::Impl {
             const std::string profile = context_image_profile(
                 "flint", i.model->info().artifact_id, kv_cache, executor->image_bytes(0),
                 executor->image_bytes(1),
-                spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string());
+                spine_model != nullptr ? "-dspine" + spine_model->artifact_hex() : std::string(),
+                cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile), profile,
+                context_image_store_options(cache, budget, budget, profile, device,
+                                            [executor](std::uint32_t position) {
+                                                return executor->image_stable_bytes(position);
+                                            }),
+                profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
+            lineages.resize(slots.size());
             host_refused   = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
@@ -1156,10 +1180,11 @@ struct FlintCore::Impl {
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
+        store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
-            tokens, std::vector<ContextMediaMark>{}, path, position,
-            [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                return executor.save_image(s, at, pages, page_bytes);
+            tokens, std::vector<ContextMediaMark>{}, path, position, lineages[s],
+            [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+                return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
@@ -1187,7 +1212,7 @@ struct FlintCore::Impl {
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
-            tokens, std::span<const ContextMediaMark>{},
+            tokens, std::span<const ContextMediaMark>{}, lineages[s],
             [&](const models::flint::SequenceImage& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
@@ -1697,6 +1722,17 @@ struct FlintCore::Impl {
         (void)request->output.preview_terminal(reason);
         push_events(*request, request->output.commit_preview(), std::nullopt);
         finish(request, reason);
+    }
+
+    // Finishes the request once its sequence holds what its tokens leave: at once when it does
+    // (`committed`), else after the speculative round's commit (finish_after_commit).
+    void finish_committed(const std::shared_ptr<Request>& request, FinishReason reason,
+                          bool committed) {
+        if (committed) {
+            finish(request, reason);
+        } else {
+            request->finish_after_commit = reason;
+        }
     }
 
     // Readies the request's next prefill step: a prompt admitted with nothing to resume may find a
@@ -2234,7 +2270,8 @@ struct FlintCore::Impl {
     // of them the policy accepted. The next step feeds the last accepted one (the first when none
     // was, as a single sampled token is fed whatever the policy decides).
     // `committed`: the sequence has read what the tokens follow; a speculative round, which has
-    // yet to read its anchor, commits after the policy has decided.
+    // yet to read its anchor, commits after the policy has decided, and a request the policy
+    // ends there finishes after that commit.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
                          std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
                          const Draws& draws) {
@@ -2297,7 +2334,7 @@ struct FlintCore::Impl {
                     r.stop_rewind = true;
                 }
             }
-            finish(request, decision.finish_reason);
+            finish_committed(request, decision.finish_reason, committed);
             return accepted;
         }
         r.feed.assign(1, tokens[accepted > 0 ? accepted - 1 : 0]);
@@ -2317,29 +2354,33 @@ struct FlintCore::Impl {
             r.feed.insert(r.feed.end(), control.begin(), control.end());
         }
         if (r.cancelled.load(std::memory_order_acquire)) {
-            finish_now(request, FinishReason::Cancelled);
+            (void)r.output.preview_terminal(FinishReason::Cancelled);
+            push_events(r, r.output.commit_preview(), std::nullopt);
+            finish_committed(request, FinishReason::Cancelled, committed);
         }
         return accepted;
     }
 
     // Whether the request's next step can be a speculative round: an Engine with drafts, room for
-    // the round in the context and the output, and no switch of sampling parameters pending (a
-    // reasoning block that has not closed yet when the request samples its answer differently).
+    // a draft in the context and the output (each proposer keeps to the room it has), and no switch
+    // of sampling parameters pending (a reasoning block that has not closed yet when the request
+    // samples its answer differently).
     [[nodiscard]] bool speculates(const Request& r) const {
         // A structured row speculates while its masks are cheap enough for the round to fill its
         // columns during the verification; otherwise it decodes plainly, a mask ahead.
         return drafts > 0 && (!r.constrained || r.mask_cost.speculates()) && r.feed.size() == 1 &&
-               r.position + drafts + 1 <= max_context &&
+               r.position + 2 <= max_context &&
                r.output.model_token_budget_remaining(r.budget->remaining()) > 1 &&
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes while `decoding` requests decode at once. Each verified row routes to
-    // its own experts, so the rows a round adds cost more as requests join; Gemma 4's measurement of
-    // this on an RTX 3090 (two requests gain with one draft each and lose with three, four lose with
-    // one) sets the same bounds here.
-    [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
-        return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
+    // The drafts a round takes, of a proposer that drafts up to `widest`, while `decoding` requests
+    // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
+    // more as requests join; Gemma 4's measurement of this on an RTX 3090 (two requests gain with
+    // one draft each and lose with three, four lose with one) sets the same bounds here.
+    [[nodiscard]] static std::uint32_t round_drafts(std::size_t decoding,
+                                                    std::uint32_t widest) noexcept {
+        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
     // Context lookup (--lookup-ngram N): when the request's last N tokens, its anchor last, appeared
@@ -2393,7 +2434,9 @@ struct FlintCore::Impl {
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        const std::uint32_t steps = round_drafts(decoding);
+        // The drafter's drafts a round, and a context lookup's.
+        const std::uint32_t steps        = round_drafts(decoding, spine_drafts);
+        const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2412,10 +2455,11 @@ struct FlintCore::Impl {
                 alone.push_back(request);
                 continue;
             }
-            if (steps > 0 && speculates(*request)) {
-                std::vector<TokenId> proposal(steps);
-                const std::uint32_t found =
-                    lookup_ngram != 0 ? lookup(*request, steps, proposal.data()) : 0;
+            if ((steps > 0 || lookup_steps > 0) && speculates(*request)) {
+                const std::uint32_t room =
+                    std::min<std::uint32_t>(lookup_steps, max_context - request->position - 1);
+                std::vector<TokenId> proposal(room);
+                const std::uint32_t found = room != 0 ? lookup(*request, room, proposal.data()) : 0;
                 if (found != 0) {
                     proposal.resize(found);
                     proposals.push_back(std::move(proposal));
@@ -2423,7 +2467,7 @@ struct FlintCore::Impl {
                     looked_up.push_back(1);
                     continue;
                 }
-                if (dspine) {
+                if (steps > 0 && request->position + steps + 1 <= max_context) {
                     drafting.push_back(request);
                     continue;
                 }
@@ -2881,6 +2925,10 @@ struct FlintCore::Impl {
             r.position += kept[j];
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
+                // A request the round ended finishes on the session its slot keeps now.
+                if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
+                    finish(batch[j], *reason);
+                }
                 if (r.words_rewind) { complete_words_rewind(r); }
                 check_capacity(batch[j]);
             } catch (...) {
@@ -3029,8 +3077,7 @@ GenerationResult FlintCore::Submission::wait(OutputSink* sink,
 FlintCore::FlintCore(FlintInstance& instance, DeviceContext& device,
                        const EngineOptions& options)
     : impl_(std::make_unique<Impl>(instance, device, options)) {
-    if (options.max_concurrency == 0 || options.max_pending_requests == 0 ||
-        options.pending_timeout_ms == 0) {
+    if (options.max_concurrency == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine core bounds are invalid");
     }
 }

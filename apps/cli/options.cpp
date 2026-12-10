@@ -287,14 +287,13 @@ std::string usage_text(const char* argv0) {
            "                                Inkling 2; Gemma 4 dflash and dspark: 1..7;\n"
            "                                dspine: up to its block less one, 7 for Gemma 4,\n"
            "                                Flint and DeepSeek-V4.1)\n"
-           "  --draft-min-p P               confidence floor 0..1 of Flash-Next MTP, DFlash2\n"
-           "                                or DSpine, of DSpine on Gemma 4, Flint or\n"
-           "                                DeepSeek-V4.1, of DSpark on Gemma 4 and of\n"
-           "                                DSpark or DFlash2 on Inkling 2: a round\n"
-           "                                ends after its first draft at or below P\n"
-           "                                (default 0 with --spec, 0.5 when\n"
-           "                                the engine chooses MTP or Inkling 2's DSpark,\n"
-           "                                0.7 when it chooses DFlash2)\n"
+           "  --draft-min-p P               draft probability floor 0..1 for Flash-Next MTP,\n"
+           "                                DFlash2 and DSpine; Gemma 4 MTP, DSpark and\n"
+           "                                DSpine; Flint and DeepSeek-V4.1 DSpine; and\n"
+           "                                Inkling 2 DSpark, DFlash2 and DSpine. Verify\n"
+           "                                through the first draft at or below P. Default\n"
+           "                                0 with --spec, 0.5 for automatic Flash-Next MTP\n"
+           "                                or Inkling 2 DSpark, 0.7 for automatic DFlash2.\n"
            "  --draft-confidence C          dspark: verify drafts while their confidence is\n"
            "                                at least C, 0..1 (default 0.5; 0 keeps every draft)\n"
            "  --draft-experts N             dspark: each drafter block keeps its N most routed\n"
@@ -317,11 +316,16 @@ std::string usage_text(const char* argv0) {
            "                                --spec is set, 0 disables it\n"
            "  --ngram-min-match N           shortest match a copy is drawn from, 4..64\n"
            "                                (default 12)\n"
-           "  --lookup-ngram N              context-lookup drafting alongside --spec (Flint,\n"
-           "                                which has no drafter, and DeepSeek-V4.1 without\n"
-           "                                it): the last N tokens are matched against the\n"
-           "                                sequence so far and what followed is proposed\n"
-           "                                (default 0: off)\n"
+           "  --lookup-ngram N              context-lookup drafting: the last N tokens are\n"
+           "                                matched against the sequence so far and what\n"
+           "                                followed is proposed, alone (Flint, Hy4-Flash,\n"
+           "                                DeepSeek-V4.1, Inkling 2) or where the drafter's\n"
+           "                                proposal would be (default 0: off; without\n"
+           "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
+           "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
+           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
+           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
+           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "PRECISION & KERNELS (off by default)\n"
            "  --lm-head-q4 | --lm-head-q6   store the output head as Q4 or Q6 while loading\n"
@@ -625,6 +629,9 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                           [&](bool on) { options.nvfp4_w4a16 = on; })) {
         } else if (arg == "--lookup-ngram") {
             options.speculative.lookup_ngram = parse_u32(value("--lookup-ngram"), "lookup-ngram");
+        } else if (arg == "--lookup-draft-tokens") {
+            options.speculative.lookup_draft_tokens =
+                parse_u32(value("--lookup-draft-tokens"), "lookup-draft-tokens");
         } else if (arg == "--mtp-attention-window") {
             const char* text = value(arg);
             options.speculative.mtp_attention_window =

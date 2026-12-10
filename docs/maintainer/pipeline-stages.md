@@ -35,7 +35,7 @@ CI and was run by a contributor, not measured here.
 (`core/device.cu`) checks before any weight is uploaded by loading a kernel on each, and the model
 family checks each device's compute capability. An `86` build therefore pipelines RTX 30 with RTX
 40 cards, and an `80` build, whose sm_80 code also runs on 8.6 and 8.9, an A100 with either. A build
-of several architectures (`70;75;80;86;89`, `75;80;86;89;120a`) pipelines cards of different code
+of several architectures (`60;61;70;75;80;86;89`, `75;80;86;89;120a`) pipelines cards of different code
 tiers, such as a V100 with a TITAN RTX and RTX 30 cards. Each rank runs the code it would run alone:
 its tier's kernels, shapes and routes (`ops/common/device_tier.h`), the weight layout and
 activation permissions of its tier (`apply_device_layouts`, `apply_rank_policies`), and the route
@@ -47,9 +47,11 @@ IOMMU group that translates its DMA (`/sys/bus/pci/devices/<address>/iommu_group
 `identity`; boot with `iommu=pt`) or is a GeForce card whose BAR1 is smaller than its memory (the
 GeForce P2P driver patches need a resizable-BAR VBIOS, and without one they hand out mailbox
 mappings that drop stores, return garbage loads and can reset the host when probed;
-`core/peer_preflight.h`). A pair that passes is probed once: a kernel stores into and loads from the
-peer's memory and the copy engine copies into it, and any wrong value disables peer access for that
-direction. Refused directions stage through pinned host memory and are reported at startup as
+`core/peer_preflight.h`). A pair joined directly by NVLink (NVML reports an active link of one
+card that ends at the other, `core/nvlink.h`) skips the BAR1 rule, since the mailbox fallback is a
+PCIe mechanism that NVLink transfers do not use; the IOMMU rule still applies to it. A pair that
+passes is probed once: a kernel stores into and loads from the peer's memory and the copy engine
+copies into it, and any wrong value disables peer access for that direction. Refused directions stage through pinned host memory and are reported at startup as
 `peer access:` warnings with the reason.
 
 ## How it works
@@ -106,9 +108,11 @@ direction. Refused directions stage through pinned host memory and are reported 
   and the scatter of the image's embeddings into the prompt stay on rank 0 with the embedding, before
   the layers run; the only thing later stages need is the multimodal RoPE positions, three rows per
   column, which travel in the control block (sized for them: eight int32 per boundary column). The
-  default split counts a resident tower on the head stage. Overlay residency stays refused at load,
-  before the weights: it borrows its encode window from the evict-ranked weights, and a later stage
-  holds whole layers that nothing could lend.
+  default split counts a resident tower on the head stage. On the Qwen3.5 family overlay residency
+  stays refused at load, before the weights: it borrows its encode window from the evict-ranked
+  weights, and a later stage holds whole layers that nothing could lend. Qwen3.8-Flash-Next and
+  Qwen4 stream their tower through a window of rank 0's own workspace, across stages and with
+  `--tensor-parallel` too ([Qwen3.8-Flash-Next](../qwen3-8-flash-next.md#sequences-kv-and-the-context-cache)).
 - **MTP works** across stages: the replay records and their fold are per state shard, on the shard's
   own device, and the draft layer and head stay on rank 0. **DFlash and DFlash2 work** too; see
   below. **The context cache works**: its transactions copy each rank's planes and state shards on

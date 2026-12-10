@@ -21,6 +21,10 @@ or against each other as a benchmark. [Send a report](#send-a-report) to add a c
 | RTX 4090, 24 GB | Windows 11, WSL2 | Inkling 2 Mini GSQ-RCO IQ3_S | an 8,192-token prompt with experts on the GPU, across restarts | [RTX 4090: WSL2](#rtx-4090-wsl2) |
 | RTX 4080 SUPER, 16 GB | Linux | Inkling 2 Mini UD-Q3_K_XL | no speculation, DSpark and DFlash2 with 512- and 4,096-token prompts | [RTX 4080 SUPER](#rtx-4080-super-inkling-2-speculation) |
 | RTX 4090 D, 48 GB; RTX 5090, 32 GB | Windows | Edge0-145B NVFP4 | experts in host memory with and without CUDA Graphs, two expert-cache sizes | [RTX 4090 D and RTX 5090](#rtx-4090-d-and-rtx-5090-edge0-under-windows) |
+| Tesla T4, 16 GB | not given | none (synthetic BF16 inputs) | the grouped BF16 GEMV of #602 before and after: 576 cases against an FP64 dot, kernel times | [Tesla T4](#tesla-t4-grouped-bf16-gemv) |
+| RTX 3060, 12 GB | Windows 11 | Qwen4-35B-A3B UD-Q4_K_M, UD-IQ4_XS | experts in host memory with and without CUDA Graphs over two releases | [RTX 3060: Qwen4-35B-A3B](#rtx-3060-qwen4-35b-a3b-under-windows) |
+| RTX 5070, 12 GB | Linux | Qwen4-35B-A3B GSQ-RCO IQ3_S | experts in host memory without drafts, with DFlash2 and with MTP, two releases | [RTX 5070: Qwen4-35B-A3B](#rtx-5070-qwen4-35b-a3b-with-host-experts) |
+| RTX 4060, 8 GB and GTX 1080 Ti, 11 GB | Linux | Gemma 4 26B-A4B-it UD-IQ4_XS | 64K INT8 KV, with expert compute on both GPUs in the reporter's build | [RTX 4060 and GTX 1080 Ti](#rtx-4060-and-gtx-1080-ti-gemma-4) |
 
 ## RTX 5070 Ti, Windows 11
 
@@ -652,6 +656,131 @@ At 4,096 tokens the three DFlash2 decode samples ranged from 304.77 to 305.92 to
 4,096 tokens both drafters measured 11.4-11.8% less prefill than no speculation; at 512 the three
 are within 0.7%. One workload of synthetic text at one sampling setting; the
 [Inkling 2 guide](../inkling2.md#dflash2) has where each drafter leads.
+
+## Tesla T4: grouped BF16 GEMV
+
+Reported by @uos1231234 in
+[iamwavecut/ninfer-all#565](https://github.com/iamwavecut/ninfer-all/issues/565), 3 December 2026.
+
+- Tesla T4 (`sm_75`), nvcc 13.0.88.
+- The grouped BF16 GEMV kernel built from the merge of
+  [#602](https://github.com/iamwavecut/ninfer-all/pull/602) (`5c1762c`) and from its first parent
+  (`4b98b2e`).
+
+Six product layouts, K of 1,024, 2,560 and 5,120, widths 1 to 16 and BF16 and FP32 outputs: all
+576 cases matched byte for byte between the two builds and matched a CPU FP64 dot product rounded
+to the output type. The inputs were synthetic BF16 values, exact multiples of 1/32 (seed 565602).
+All 32 instantiations went from a 104-byte stack frame to none.
+
+Median kernel times at K 2,560 for products of 32, 32, 640 and 50 rows, CUDA events over 4,000
+launches an arm after a warm-up, four alternating rounds:
+
+| Width | Before (µs) | After (µs) |
+|---:|---:|---:|
+| 1 | 29.305 | 10.206 |
+| 4 | 31.738 | 21.026 |
+| 16 | 84.778 | 74.493 |
+
+At width 16 the smaller layouts, products of 7 and 33 rows and of 64 and 64, took 1.84% and 2.67%
+longer. One card; end-to-end decode was not measured.
+
+## RTX 3060: Qwen4-35B-A3B under Windows
+
+Reported by @brettcampbell22 in
+[iamwavecut/ninfer-all#357](https://github.com/iamwavecut/ninfer-all/issues/357), 5 December 2026.
+
+- RTX 3060 12 GB (`sm_86`, PCIe 4.0 x16), driver 591.59, WDDM, hardware-accelerated GPU scheduling
+  unset; Windows 11 Pro (build 26300), Core i5-11500, 64 GB of RAM. The second report names the
+  card "RTX 3060 Laptop GPU (12 GB)".
+- The Windows x64 CUDA 13.4 packages of releases 2026-12-05.1 (`09d8227`) and 2026-12-05.6
+  (`009f86c`).
+- The published UD-Q4_K_M and UD-IQ4_XS artifacts and the IQ4_NL n-gram table, checked against
+  `SHA256SUMS`.
+
+On 2026-12-05.1, with experts in host memory and CUDA Graphs on, the server stopped in its warm-up
+before it listened (the device wait report fired after 120 s), with the defaults as well as with
+this command:
+
+```powershell
+ninfer-serve Qwen4-35B-A3B-UD-Q4_K_M-ninfer-v3.ninfer --model-id qwen4 --max-context 8192 --device 0 `
+  --expert-residency host --ngram-table Qwen4-35B-A3B-ngram-table-IQ4_NL-ninfer-v3.ninfer `
+  --spec none --expert-cache-mib 2048
+```
+
+`--no-cuda-graph` served. 2026-12-05.6 serves with graphs
+([#638](https://github.com/iamwavecut/ninfer-all/pull/638)): the UD-IQ4_XS artifact, experts in
+host memory, MTP with two drafts, the table in RAM; `CUDA graphs ready` took 751 ms and the server
+loaded in 28 to 52 s, also with a [loop adapter](../looped-qwen.md) of three passes. The reporter
+gives ranges over their requests, without prompt lengths:
+
+| Release | CUDA Graphs | Decode (tok/s) | Prompt (tok/s) |
+|---|---|---:|---:|
+| 2026-12-05.1 | `--no-cuda-graph` | 56 to 61 | about 1,600 to 1,700 |
+| 2026-12-05.6 | on | 64 to 79 | about 1,600 to 1,700 |
+
+## RTX 5070: Qwen4-35B-A3B with host experts
+
+Reported by @dev-gvs in
+[iamwavecut/ninfer-all#693](https://github.com/iamwavecut/ninfer-all/issues/693), 7 December 2026.
+
+- RTX 5070 12 GB (48 SMs, 250 W, PCIe 4.0 x16), driver 620.85.02, about 990 MiB held by the desktop;
+  Ryzen 9 9950X, 96 GB of RAM, Linux 7.3.7.
+- The `cuda13.4` images of releases 2026-12-07.3 (`eed2211`) and 2026-12-07.4 (`ccc2d1e`).
+- GSQ-RCO IQ3_S with experts and embeddings in host memory, the IQ4_NL n-gram table in RAM,
+  `--kv-dtype rk8v4 --kv-resident 8192 --max-context 409600`; the drafted runs add
+  `--lookup-ngram 8 --lookup-draft-tokens 7`.
+
+One prompt of 384 greedy tokens, which both releases answer with the same text in the same rounds,
+mean of two runs:
+
+| Drafts | 2026-12-07.3 (tok/s) | 2026-12-07.4 (tok/s) |
+|---|---:|---:|
+| none | 152.6 | 148.1 |
+| DFlash2, 6 tokens, `--draft-min-p 0.6` | 322.9 | 291.8 |
+| MTP, 3 tokens, `--draft-min-p 0.5` | 310.6 | 290.1 |
+
+The loss without drafts comes from the hyper-connection reads, which 2026-12-07.4 moved to
+thread-block clusters on every Blackwell card: on this card they are slower at one token. The card's
+[device profile](../device-profiles.md#what-is-calibrated) now names the earlier launches where they
+measured faster. The loss with drafts did not appear on two rented RTX 5070s.
+
+The reporter's [follow-up traces](https://github.com/iamwavecut/ninfer-all/issues/693#issuecomment-7510774309)
+show that copies submitted by the host wait in the CUDA queue during the last verification graph,
+which grew from 3 layers to 21. On a single Blackwell GPU, verification that waits on host-submitted
+expert copies now uses graphs of at most six layers.
+
+On a rented RTX 5070 at 250 W, shorter graphs increased decode throughput under a competing CUDA
+context by 75–81% with DFlash2 and 78–85% with MTP over three prompts. The idle changes were −0.9%
+to +2.4%. On an RTX PRO 6000 Blackwell Server Edition at 600 W, MTP went from 49.8–85.3 to
+79.9–133.6 tok/s under the competing context, a 53–60% gain, and changed by 1.0–1.7% at idle.
+Greedy token IDs matched for each prompt in both graph layouts. The RTX 5070 used GSQ IQ3_XXS and
+a BF16 n-gram table, and the RTX PRO 6000 used Q8_0 for both. The rented-host tests used a CUDA
+workload to compete for GPU time. The reporter's Wayland run used the released graph layout.
+
+## RTX 4060 and GTX 1080 Ti: Gemma 4
+
+Reported by @drgf2y7cb7-afk in
+[iamwavecut/ninfer-all#661](https://github.com/iamwavecut/ninfer-all/issues/661), 6 December 2026.
+
+The reporter ran a local build based on `cd09a9043d63` with CUDA 12.9.86 and GCC 14.2 on Linux,
+with a Ryzen 7 3700X. The RTX 4060 handled wide prefill. Both GPUs and eight CPU expert threads
+computed narrow calls and decode. The GTX 1080 Ti used the expert weights as stored. The server used
+65,536 positions of INT8 KV, a 4 GiB host prefix cache, one request at a time and no speculation.
+
+All 92 full-vocabulary logit comparisons matched exactly between the configurations. The report
+also records 46 replay comparisons per configuration. An installed-system check processed a
+63,000-token prompt and generated 32 tokens without truncation, with the Vision helper resident.
+
+| Workload | RTX 4060 only | RTX 4060 + GTX 1080 Ti |
+|---|---:|---:|
+| Saved 22.7K-token request, with no tool execution | 12.00 s | 11.17 s |
+| Cached 12K-token follow-up | 1.75 s | 1.42 s |
+| 11 input tokens, 128 generated tokens | 2.77 s | 2.91 s |
+
+These are single runs on the same host, binary, artifact and requests. The single-GPU run used
+a fixed 768 MiB expert cache. The two-GPU run used automatic expert caches and workspace reuse.
+The times measure the complete configurations. The Pascal path in this test was local to the
+reporter's build.
 
 ## Send a report
 

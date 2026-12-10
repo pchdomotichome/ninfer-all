@@ -142,22 +142,28 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
         throw std::invalid_argument(std::string("Gemma 4: --spec ") + spec +
                                     " requires --draft-tokens in [1,7]");
     }
-    if ((speculative.draft_min_p.value_or(0.0F) != 0 && !block) ||
-        speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_archive_bytes != 0 ||
+    const float floor = speculative.draft_min_p.value_or(0.0F);
+    if (!(floor >= 0.0F && floor <= 1.0F) || (floor > 0 && !block && !mtp)) {
+        throw std::invalid_argument("Gemma 4: --draft-min-p requires a drafter and a value in [0,1]");
+    }
+    if (speculative.mtp_attention_window.value_or(0) != 0 || speculative.ngram_archive_bytes != 0 ||
         speculative.proposal_head == ProposalHead::Optimized ||
         (speculative.proposal_head != ProposalHead::Auto && !block)) {
         throw std::invalid_argument("Gemma 4 has no n-gram archive, --mtp-attention-window or "
-                                    "proposal head, and --draft-min-p only with --spec dspine, "
-                                    "dflash or dspark");
+                                    "proposal head");
     }
     if (speculative.draft_confidence || speculative.draft_experts) {
         throw std::invalid_argument("Gemma 4 has no --draft-confidence or --draft-experts; "
-                                    "--draft-min-p sets a DSpark or DSpine round's floor");
+                                    "--draft-min-p sets the draft probability floor");
     }
     if (!mtp && !block && speculative.lookup_ngram != 0) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dspine, dflash or "
                                     "dspark");
     }
+    // A context lookup's drafts a round, apart from the drafter's: a verification takes at most
+    // eight rows, the anchor and seven drafts.
+    const std::uint32_t lookup_drafts = runtime::lookup_round_width(
+        speculative, 7, SpeculativeOptions::kAutomaticLookupDraftTokens, "Gemma 4");
     if (!mtp && !block && speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
         throw std::invalid_argument(
             "--adaptive-mtp requires --spec mtp, dflash, dspark or dspine");
@@ -250,10 +256,13 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     models::gemma4::ExecutorOptions executor;
     // One more position than the Engine admits: scoring puts <bos> in front of a window.
+    executor.image_blocks = options.context_cache.host_cache_sharing.value();
     executor.max_context   = options.max_context + 1;
     executor.sequences     = std::clamp<std::uint32_t>(options.max_concurrency, 1, kMaximumConcurrency);
     executor.cuda_graphs   = resolve_cuda_graphs(options, !model->expert_banks().empty());
     executor.draft_tokens  = mtp || block ? speculative.draft_tokens : 0;
+    executor.draft_min_p   = mtp ? floor : 0.0F;
+    executor.lookup_tokens = lookup_drafts;
     executor.dspine        = block;
     executor.kv_cache      = options.kv_cache;
     executor.expert_cache_bytes = options.expert_cache_bytes;
@@ -399,6 +408,11 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                            drafter.config.num_attention_heads, executor.draft_tokens,
                            speculative.lookup_ngram != 0 ? " where no context lookup matches" : "",
                            double(instance->executor->memory().dspine_bytes) / 1048576.0);
+    }
+    if (lookup_drafts != 0) {
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "Gemma 4: context lookup, %u-token match, up to %u drafts a round",
+                           speculative.lookup_ngram, lookup_drafts);
     }
     if ((mtp || block) && speculative.ngram_draft_tokens != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
@@ -563,6 +577,10 @@ struct Gemma4Core::Request {
     // the sequence goes back to that many tokens after it.
     std::optional<std::size_t> hold_fed;
     bool stop_rewind = false;
+    // A speculative round ended the request (its output policy, or a cancellation): it finishes
+    // once the round has committed what its sequence keeps, so the session it reports is its
+    // slot's.
+    std::optional<FinishReason> finish_after_commit;
     // Banned words (bad_words) with rewinds: the tokens its sequence had read before the generated
     // token where a banned word's hold begins, and the purpose of the draw that took that token,
     // whose logits the slot's hold_logits keep. words_rewind: a rewind to that generated token
@@ -625,6 +643,10 @@ struct Gemma4Core::Impl {
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // the drafter's drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
+    const std::uint32_t lookup_drafts; // a context lookup's drafts a round (--lookup-draft-tokens)
+    // The most drafts a verification takes per row, the drafter's or a lookup's: the width of the
+    // sampling planes and of the per-position statistics.
+    const std::uint32_t verify_drafts;
     // --spec dspine, dflash or dspark: a masked block drafter in the assistant's place.
     const bool dspine;
     const SpeculativeBackend backend;
@@ -658,6 +680,10 @@ struct Gemma4Core::Impl {
     // reuse after the copies before it.
     using Store = ContextImageStore<models::gemma4::SequenceImage>;
     Store store;
+    // Each sequence\'s host pages that its state still holds (--host-cache-sharing).
+    std::vector<Store::Lineage> lineages;
+    // The host images' budget bytes that could not be pinned at startup (pin_reserve).
+    std::uint64_t host_refused = 0;
     // Session slots (session_slots.h).
     SessionSlots session;
     // --prefix-cache-file: the store written at a clean stop and read at startup.
@@ -709,6 +735,8 @@ struct Gemma4Core::Impl {
           structured_output(options.structured_output),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
+          lookup_drafts(i.executor->options().lookup_tokens),
+          verify_drafts(i.executor->verify_tokens()),
           dspine(options.speculative.backend == SpeculativeBackend::DSpine ||
                  options.speculative.backend == SpeculativeBackend::DFlash ||
                  options.speculative.backend == SpeculativeBackend::DSpark),
@@ -731,7 +759,8 @@ struct Gemma4Core::Impl {
             const ContextCacheOptions sized  = resolve_auto_host_cache_now(
                 cache, options.enable_vision ? std::uint64_t(options.media_cache_bytes) +
                                                    options.media_live_bytes
-                                             : 0U);
+                                             : 0U,
+                device);
             const std::uint64_t budget =
                 sized.host_cache_budget_bytes.value_or(cache.host_kv_capacity_bytes);
             auto* executor            = i.executor.get();
@@ -742,12 +771,18 @@ struct Gemma4Core::Impl {
                 executor->image_bytes(1),
                 spine_model != nullptr    ? "-dspine" + spine_model->artifact_hex()
                 : dflash_model != nullptr ? "-" + dflash_model->component
-                                          : std::string());
+                                          : std::string(),
+                cache.host_cache_sharing.value());
             store.configure(
-                context_image_store_options(cache, budget, budget, profile), profile,
+                context_image_store_options(cache, budget, budget, profile, device,
+                                            [executor](std::uint32_t position) {
+                                                return executor->image_stable_bytes(position);
+                                            }),
+                profile,
                 [executor](std::uint32_t position) { return executor->image_bytes(position); },
                 [executor] { CUDA_CHECK(ninfer::wait_for_stream(executor->head_stream())); });
-            store.pin_reserve();
+            lineages.resize(slots.size());
+            host_refused   = store.pin_reserve();
             cache_file     = cache.hybrid.persistent_file;
             cache_identity = cache.hybrid.persistent_identity;
             cache_save     = cache.hybrid.persistent_save;
@@ -756,7 +791,7 @@ struct Gemma4Core::Impl {
         }
         const std::size_t rows = slots.size();
         // A sampling call's columns per row: one, or a verification's drafts and bonus.
-        const std::size_t width = std::size_t(drafts) + 1;
+        const std::size_t width = std::size_t(verify_drafts) + 1;
         if (structured_output) {
             token_mask = DeviceBuffer(rows * width * mask_words() * sizeof(std::uint32_t));
             host_mask  = std::make_unique<PinnedHostBuffer>(rows * width * mask_words() *
@@ -806,12 +841,12 @@ struct Gemma4Core::Impl {
             workspace =
                 std::max(workspace, ops::speculative_accept_coupled_drafts_workspace_capacity_bytes(
                                         static_cast<std::int32_t>(domain), 1,
-                                        static_cast<std::int32_t>(drafts), 1,
+                                        static_cast<std::int32_t>(verify_drafts), 1,
                                         static_cast<std::int32_t>(rows)));
             const auto plane = [&](std::size_t count) {
                 return DeviceBuffer(rows * count * sizeof(std::int32_t));
             };
-            spec_drafts   = plane(drafts);
+            spec_drafts   = plane(verify_drafts);
             spec_targets  = plane(width);
             spec_licensed = plane(width);
             spec_extents  = plane(1);
@@ -821,7 +856,7 @@ struct Gemma4Core::Impl {
             spec_anchors  = plane(1);
             spec_columns  = plane(1);
             counts_backup = DeviceBuffer(rows * domain * sizeof(std::int32_t));
-            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (drafts + width + 5) *
+            host_spec     = std::make_unique<PinnedHostBuffer>(rows * (verify_drafts + width + 5) *
                                                                sizeof(std::int32_t));
         }
         sample_workspace = std::make_unique<WorkspaceArena>(workspace);
@@ -881,7 +916,7 @@ struct Gemma4Core::Impl {
                 CUDA_CHECK(ninfer::fill_and_wait(plane->p, 0, plane->bytes));
             }
             // A round's width is its drafts and the bonus column, one draft to all of them.
-            for (std::uint32_t k = 1; k <= drafts; ++k) {
+            for (std::uint32_t k = 1; k <= verify_drafts; ++k) {
                 const auto columns  = static_cast<std::int32_t>(k + 1);
                 const Tensor logits = instance.executor->logits(k + 1);
                 const Tensor drafted(spec_drafts.p, DType::I32, {static_cast<std::int32_t>(k), 1});
@@ -930,7 +965,7 @@ struct Gemma4Core::Impl {
         const auto& executor = *instance.executor;
         const std::uint32_t at    = executor.position(r.slot);
         const std::uint32_t ahead = std::max<std::uint32_t>(
-            drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
+            verify_drafts + 1, static_cast<std::uint32_t>(r.feed.size()));
         bool can = false;
         if (r.words_fed) {
             const auto from = static_cast<std::uint32_t>(*r.words_fed);
@@ -1322,10 +1357,11 @@ struct Gemma4Core::Impl {
         auto& executor      = *instance.executor;
         const auto position = at != nullptr ? at->position : executor.position(s);
         if (position != tokens.size()) { return; } // the state holds other tokens
+        store.trim(lineages[s], executor.take_image_floor(s));
         const auto bytes = store.put(
-            tokens, media, path, position,
-            [&](std::span<std::byte* const> pages, std::size_t page_bytes) {
-                return executor.save_image(s, at, pages, page_bytes);
+            tokens, media, path, position, lineages[s],
+            [&](std::span<std::byte* const> pages, std::size_t page_bytes, std::size_t first) {
+                return executor.save_image(s, at, pages, page_bytes, first);
             });
         if (!bytes) { return; }
         std::lock_guard lock(stats_mutex);
@@ -1355,7 +1391,7 @@ struct Gemma4Core::Impl {
                         const std::vector<MediaMark>& media) {
         auto& executor   = *instance.executor;
         const auto bytes = store.load(
-            tokens, media,
+            tokens, media, lineages[s],
             [&](const models::gemma4::SequenceImage& header, std::span<std::byte* const> pages,
                 std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
@@ -1523,11 +1559,11 @@ struct Gemma4Core::Impl {
         if (drafts > 0) {
             r.speculative.backend      = backend;
             r.speculative.enabled      = true;
-            r.speculative.draft_window = drafts;
-            r.speculative.accepted_per_position.assign(drafts, 0);
+            r.speculative.draft_window = verify_drafts;
+            r.speculative.accepted_per_position.assign(verify_drafts, 0);
             if (mtp_controller) {
                 r.speculative.adaptive = true;
-                r.speculative.rounds_per_window.assign(drafts, 0);
+                r.speculative.rounds_per_window.assign(verify_drafts, 0);
                 r.mtp_signal.reset();
             }
         }
@@ -1942,6 +1978,17 @@ struct Gemma4Core::Impl {
         (void)request->output.preview_terminal(reason);
         push_events(*request, request->output.commit_preview(), std::nullopt);
         finish(request, reason);
+    }
+
+    // Finishes the request once its sequence holds what its tokens leave: at once when it does
+    // (`committed`), else after the speculative round's commit (finish_after_commit).
+    void finish_committed(const std::shared_ptr<Request>& request, FinishReason reason,
+                          bool committed) {
+        if (committed) {
+            finish(request, reason);
+        } else {
+            request->finish_after_commit = reason;
+        }
     }
 
     // Readies the request's next prefill step: a prompt admitted with nothing to resume may find a
@@ -2484,7 +2531,8 @@ struct Gemma4Core::Impl {
     // of them the policy accepted. The next step feeds the last accepted one (the first when none
     // was, as a single sampled token is fed whatever the policy decides).
     // `committed`: the sequence has read what the tokens follow; a speculative round, which has
-    // yet to read its anchor, commits after the policy has decided.
+    // yet to read its anchor, commits after the policy has decided, and a request the policy
+    // ends there finishes after that commit.
     std::uint32_t accept(const std::shared_ptr<Request>& request, std::span<const TokenId> tokens,
                          std::span<const runtime::RawTokenLogprob> logprobs, bool committed,
                          const Draws& draws) {
@@ -2559,7 +2607,7 @@ struct Gemma4Core::Impl {
                     r.stop_rewind = true;
                 }
             }
-            finish(request, decision.finish_reason);
+            finish_committed(request, decision.finish_reason, committed);
             return accepted;
         }
         r.feed.assign(1, tokens[accepted > 0 ? accepted - 1 : 0]);
@@ -2579,7 +2627,9 @@ struct Gemma4Core::Impl {
             r.feed.insert(r.feed.end(), control.begin(), control.end());
         }
         if (r.cancelled.load(std::memory_order_acquire)) {
-            finish_now(request, FinishReason::Cancelled);
+            (void)r.output.preview_terminal(FinishReason::Cancelled);
+            push_events(r, r.output.commit_preview(), std::nullopt);
+            finish_committed(request, FinishReason::Cancelled, committed);
         }
         return accepted;
     }
@@ -2598,13 +2648,15 @@ struct Gemma4Core::Impl {
                !(r.options.execution.post_thinking_sampling && !r.post_thinking);
     }
 
-    // The drafts a round takes while `decoding` requests decode at once. Each verified row routes to
-    // its own experts, so the rows a round adds cost more as requests join: measured on an RTX 3090
-    // over 384-token chat answers, two requests gain with one draft each (370.0 tok/s together
-    // against 310.1 plain) and lose most of it with three (330.0), three gain a little with one
-    // (365.7 against 354.7) and four lose with one (387.6 against 397.2).
-    [[nodiscard]] std::uint32_t round_drafts(std::size_t decoding) const noexcept {
-        return decoding == 1 ? drafts : decoding <= 3 ? 1U : 0U;
+    // The drafts a round takes, of a proposer that drafts up to `widest`, while `decoding` requests
+    // decode at once. Each verified row routes to its own experts, so the rows a round adds cost
+    // more as requests join: measured on an RTX 3090 over 384-token chat answers, two requests gain
+    // with one draft each (370.0 tok/s together against 310.1 plain) and lose most of it with
+    // three (330.0), three gain a little with one (365.7 against 354.7) and four lose with one
+    // (387.6 against 397.2).
+    [[nodiscard]] static std::uint32_t round_drafts(std::size_t decoding,
+                                                    std::uint32_t widest) noexcept {
+        return decoding == 1 ? widest : decoding <= 3 ? std::min(widest, 1U) : 0U;
     }
 
     // One step of every decoding request. Those that speculate run one round together, the rest one
@@ -2615,7 +2667,8 @@ struct Gemma4Core::Impl {
         for (const Slot& slot : slots) {
             if (slot.request && slot.request->decoding) { ++decoding; }
         }
-        const std::uint32_t steps = round_drafts(decoding);
+        const std::uint32_t steps        = round_drafts(decoding, drafts);
+        const std::uint32_t lookup_steps = round_drafts(decoding, lookup_drafts);
         std::vector<std::shared_ptr<Request>> deferred;
         for (const Slot& slot : slots) {
             // A copy: finishing or failing the request clears its slot.
@@ -2665,7 +2718,7 @@ struct Gemma4Core::Impl {
             } catch (...) { fail(request, std::current_exception()); }
         }
         if (!batch.empty()) { plain_step(batch); }
-        if (!speculative.empty()) { speculative_round(speculative, steps); }
+        if (!speculative.empty()) { speculative_round(speculative, steps, lookup_steps); }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
         stats.decode_row_rounds += alone.size() + batch.size() + speculative.size();
@@ -2782,7 +2835,7 @@ struct Gemma4Core::Impl {
     // own keyed draw, so the output is what plain decoding samples), the output policy takes what
     // it accepts of the run, and the executor commits the tokens fed up to the last of them.
     void speculative_round(const std::vector<std::shared_ptr<Request>>& batch,
-                           std::uint32_t max_steps) {
+                           std::uint32_t max_steps, std::uint32_t lookup_steps) {
         auto& executor      = *instance.executor;
         const std::size_t b = batch.size();
         std::vector<std::uint32_t> sequences;
@@ -2814,20 +2867,23 @@ struct Gemma4Core::Impl {
             steps = std::clamp<std::uint32_t>(
                 mtp_controller->select(signals, available, room, cohort), 1, limit);
         }
-        std::vector<TokenId> all_drafts(b * drafts);
+        std::vector<TokenId> all_drafts(b * verify_drafts);
         std::vector<std::uint32_t> draft_extents(b, steps);
         // Context lookup (--lookup-ngram N): a row whose last N tokens, its anchor last, appeared
-        // earlier in its sequence proposes what followed then, in place of the assistant's guess,
-        // which is weakest where the output repeats its input; verification keeps it exact.
+        // earlier in its sequence proposes what followed then, up to lookup_steps drafts that the
+        // context has room for, in place of the assistant's guess, which is weakest where the
+        // output repeats its input; verification keeps it exact.
         std::vector<char> looked_up(b, 0);
         std::size_t lookups = 0;
-        if (lookup_ngram != 0) {
+        if (lookup_steps != 0) {
             for (std::size_t j = 0; j < b; ++j) {
                 std::vector<TokenId>& ledger = slots[batch[j]->slot].fed;
                 ledger.push_back(anchors[j]);
-                const std::uint32_t found =
-                    runtime::lookup_draft(ledger, lookup_ngram, steps, all_drafts.data() + j * drafts,
-                                          slots[batch[j]->slot].lookup_lag);
+                const std::uint32_t room = std::min<std::uint32_t>(
+                    lookup_steps, max_context - batch[j]->position - 1);
+                const std::uint32_t found = runtime::lookup_draft(
+                    ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
+                    slots[batch[j]->slot].lookup_lag);
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;
@@ -2851,8 +2907,7 @@ struct Gemma4Core::Impl {
                 mtp_lengths.push_back(static_cast<std::int32_t>(batch[j]->position));
             }
             std::vector<TokenId> mtp_drafts(mtp_sequences.size() * steps);
-            // A masked block drafter's greedy drafts, each row's cut after its first draft at or
-            // below the floor (--draft-min-p).
+            // Verify each row through its first proposal at or below the probability floor.
             std::vector<std::uint32_t> lengths(mtp_sequences.size(), steps);
             if (dspine) {
                 std::vector<float> confidence(mtp_drafts.size());
@@ -2870,12 +2925,12 @@ struct Gemma4Core::Impl {
                 }
             } else {
                 executor.draft(mtp_sequences, mtp_anchors, mtp_drafts, steps, mtp_configs,
-                               mtp_lengths);
+                               mtp_lengths, lengths);
             }
             for (std::size_t j = 0, m = 0; j < b; ++j) {
                 if (looked_up[j]) { continue; }
                 std::copy_n(mtp_drafts.begin() + std::ptrdiff_t(m * steps), steps,
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts));
+                            all_drafts.begin() + std::ptrdiff_t(j * verify_drafts));
                 draft_extents[j] = lengths[m];
                 ++m;
             }
@@ -2903,8 +2958,8 @@ struct Gemma4Core::Impl {
         std::vector<TokenId> proposed;
         proposed.reserve(b * k);
         for (std::size_t j = 0; j < b; ++j) {
-            proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * drafts),
-                            all_drafts.begin() + std::ptrdiff_t(j * drafts + k));
+            proposed.insert(proposed.end(), all_drafts.begin() + std::ptrdiff_t(j * verify_drafts),
+                            all_drafts.begin() + std::ptrdiff_t(j * verify_drafts + k));
         }
         // The rows are packed at their own widths, no row verifying columns it cannot take; a row
         // that gathers logprobs keeps every row at the round's width, the layout their gather reads.
@@ -3019,7 +3074,7 @@ struct Gemma4Core::Impl {
         const std::size_t top = b * w * kMaximumTokenLogprobs;
         auto* host_ids        = static_cast<std::int32_t*>(host_logprobs->data());
         auto* host_values     = reinterpret_cast<float*>(
-            host_ids + slots.size() * (std::size_t(drafts) + 1) * kMaximumTokenLogprobs);
+            host_ids + slots.size() * (std::size_t(verify_drafts) + 1) * kMaximumTokenLogprobs);
         if (gather) {
             Tensor ids(logprob_ids.p, DType::I32, {ops::kLogprobTopK, columns, rows_n});
             Tensor values(logprob_values.p, DType::FP32, {ops::kLogprobTopK, columns, rows_n});
@@ -3178,6 +3233,10 @@ struct Gemma4Core::Impl {
             r.position += kept[j];
             if (r.stop_rewind) { rewind_to_hold(r); }
             try {
+                // A request the round ended finishes on the session its slot keeps now.
+                if (const auto reason = std::exchange(r.finish_after_commit, std::nullopt)) {
+                    finish(batch[j], *reason);
+                }
                 if (r.words_rewind) { complete_words_rewind(r); }
                 check_capacity(batch[j]);
             } catch (...) {
@@ -3333,8 +3392,7 @@ GenerationResult Gemma4Core::Submission::wait(OutputSink* sink,
 Gemma4Core::Gemma4Core(Gemma4Instance& instance, DeviceContext& device,
                        const EngineOptions& options)
     : impl_(std::make_unique<Impl>(instance, device, options)) {
-    if (options.max_concurrency == 0 || options.max_pending_requests == 0 ||
-        options.pending_timeout_ms == 0) {
+    if (options.max_concurrency == 0 || options.pending_timeout_ms == 0) {
         throw std::invalid_argument("Engine core bounds are invalid");
     }
 }
@@ -3613,7 +3671,8 @@ MemorySummary Gemma4Core::memory_summary() const {
     out.max_context = impl_->max_context;
     out.kv_capacity = device_kv_capacity(*impl_);
     out.kv_cache    = impl_->instance.executor->options().kv_cache;
-    out.host_kv_capacity_bytes = impl_->store.host_budget();
+    out.host_kv_capacity_bytes   = impl_->store.host_budget();
+    out.host_cache_refused_bytes = impl_->host_refused;
     {
         std::lock_guard lock(impl_->stats_mutex);
         out.host_kv_occupied_bytes = impl_->stats.host_kv_occupied_bytes;

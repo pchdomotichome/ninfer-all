@@ -12,8 +12,8 @@
 // chunks run up to prefill_chunk tokens of one sequence; decode steps run one token of each of
 // several sequences at once, replayed from a CUDA graph per batch size.
 //
-// With draft_tokens, verify() runs a sequence's next token (its anchor) and up to draft_tokens
-// proposed tokens after it as decode rows, and commit() keeps the first ones. With a DSpine
+// With draft_tokens or lookup_tokens, verify() runs a sequence's next token (its anchor) and up to
+// the wider of them proposed tokens after it as decode rows, and commit() keeps the first ones. With a DSpine
 // drafter (ExecutorOptions::dspine) every pass stores the drafter's taps of the rows it computes,
 // the rows a sequence keeps go into the drafter's context ring, and draft() proposes. With the
 // model's DSpark drafter (ExecutorOptions::dspark) every pass writes the drafter's context keys and
@@ -56,6 +56,9 @@ struct InsufficientMemory : std::runtime_error {
 };
 
 struct ExecutorOptions {
+    // Sequence images start with their whole blocks of positions (core/image_blocks.h), so later
+    // images of a state can share them (--host-cache-sharing).
+    bool image_blocks = false;
     // GGUF NVFP4 routed experts take NVFP4 activations in their matrix products on a device that
     // runs the 120a code (gguf::moe_matrix_fp4); false keeps q8_1 (--nvfp4-w4a16,
     // --nvfp4-w4a8-int).
@@ -87,10 +90,12 @@ struct ExecutorOptions {
     LoopCdMode loop_cd_mode         = LoopCdMode::Hidden;
     float loop_cd_omega             = 0.0F;
     std::uint32_t loop_cd_reference = 0;
-    // Proposed tokens a verification may carry per sequence after its anchor (0: no
-    // verification); a verification's rows, the anchors and drafts of all its sequences, are at
-    // most 8.
+    // Drafts a drafter proposes per sequence a round (0: no drafter); a verification's rows, the
+    // anchors and drafts of all its sequences, are at most 8.
     std::uint32_t draft_tokens = 0;
+    // Drafts of a context lookup a verification may carry per sequence (--lookup-draft-tokens, 0:
+    // no lookup). A verification takes the wider of the two.
+    std::uint32_t lookup_tokens = 0;
     // One checkpoint of every sequence's rings (snapshot/restore), allocated with the caches.
     bool checkpoints = true;
     // Drafts with the model's DSpine drafter (Model::dspine(), draft_tokens of them at most).
@@ -230,6 +235,8 @@ public:
     [[nodiscard]] Tensor logits(std::uint32_t rows) const;
 
     [[nodiscard]] std::uint32_t draft_tokens() const noexcept;
+    // The most drafts a verification takes per sequence: draft_tokens or lookup_tokens, the wider.
+    [[nodiscard]] std::uint32_t verify_tokens() const noexcept;
     void verify(std::span<const std::uint32_t> sequences, std::span<const std::int32_t> tokens,
                 std::span<const std::uint32_t> widths = {});
     void commit(std::span<const std::uint32_t> sequences, std::span<const std::uint32_t> kept);
@@ -257,8 +264,14 @@ public:
     // checkpoint or image) it may read and still rewind() to it.
     [[nodiscard]] std::uint32_t rewind_reach(std::uint32_t sequence, std::uint32_t position) const;
     [[nodiscard]] std::uint64_t image_bytes(std::uint32_t position) const;
+    // The pages before `first_page` hold their bytes already.
     SequenceImage save_image(std::uint32_t sequence, const SequenceSnapshot* at,
-                             std::span<std::byte* const> pages, std::size_t page_bytes);
+                             std::span<std::byte* const> pages, std::size_t page_bytes,
+                             std::size_t first_page = 0);
+    // The bytes at an image's start that every later image of the same state repeats (none
+    // without ExecutorOptions::image_blocks), and ImageFloors::take.
+    [[nodiscard]] std::uint64_t image_stable_bytes(std::uint32_t position) const;
+    std::uint32_t take_image_floor(std::uint32_t sequence);
     void load_image(std::uint32_t sequence, const SequenceImage& image,
                     std::span<std::byte* const> pages, std::size_t page_bytes);
 

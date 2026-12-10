@@ -284,9 +284,22 @@ NINFER_FLASH_NEXT_DEVICES=0,1 \
 `NINFER_FLASH_NEXT_MEDIA_ONLY=1` runs the media prompt cache regression alone (needs an artifact
 with Vision): a follow-up turn resumes past its image without encoding it again, a new image is
 encoded alone after the reused prefix, a changed image is not reused, a restarted Engine restores
-the media prefix from disk and continues as the live one did, and media requests draft with MTP;
-`NINFER_FLASH_NEXT_EXPERTS=host|disk` places the experts. On two 24 GB GPUs the Vision tower does
-not fit beside every expert at the test's options; place the experts on the host there.
+the media prefix from disk and continues as the live one did, and media requests draft with MTP.
+It then runs three images under a `--vision-max-merged` of 256 tokens: they are encoded one a
+round, the prompt steps stop where each next round starts, and the answer equals the one with all
+three images encoded at once. `NINFER_FLASH_NEXT_EXPERTS=host|disk` places the experts and
+`NINFER_FLASH_NEXT_VISION_RESIDENCY=overlay` streams the tower. On two 24 GB GPUs the Vision tower
+does not fit beside every expert at the test's options; place the experts on the host there.
+`NINFER_FLASH_NEXT_VISION_ONLY=1` compares the streamed Vision tower (`--vision-residency overlay`)
+with the resident one: the same greedy tokens and log probabilities for one image and for three
+whose merged tokens exceed `NINFER_FLASH_NEXT_VISION_MAX_MERGED` (default 640) together, so the
+prompt prefills between rounds of media, each request reporting the items the streamed tower
+encoded, and the three again beside a text prompt of four chunks;
+`NINFER_FLASH_NEXT_VISION_TOKENS` sets the tokens each decodes (24), `NINFER_FLASH_NEXT_EXPERTS`
+places the experts and
+`NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL=1` divides the model over `NINFER_FLASH_NEXT_DEVICES`
+(stages otherwise). `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
+for checks that compare two runs of one model.
 `NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix regression alone (the full run runs it
 last but one): a second conversation with the first one's 1,100-token system message resumes from
 the state kept at its end and decodes as on a fresh Engine, and with host or disk experts on one
@@ -313,7 +326,8 @@ stay within the 384 MiB the cache leaves free.
 `NINFER_FLASH_NEXT_SAMPLING_ONLY=1` repeats the seeded K=1 request over three sequence slots,
 with and without CUDA graphs, and reports the first differing token's top-logprob records.
 `NINFER_FLASH_NEXT_LOOP_ADAPTER=PATH` runs every mode with a loop adapter overlay
-([Looped Qwen3.8-Flash-Next](../docs/looped-qwen.md#looped-qwen38-flash-next));
+([Looped Qwen3.8-Flash-Next](../docs/looped-qwen.md#looped-qwen38-flash-next), or
+[Looped Qwen4-35B-A3B](../docs/looped-qwen.md#looped-qwen4-35b-a3b) with a Qwen4-35B-A3B artifact);
 `NINFER_FLASH_NEXT_LOOP_PASSES` and `NINFER_FLASH_NEXT_LOOP_CD_OMEGA` set its passes and LoopCD
 weight. `NINFER_FLASH_NEXT_LOOP_ONLY=1` runs the loop checks alone, comparing tokens and log
 probabilities exactly: one pass against the base model, CUDA Graphs against eager execution, and
@@ -395,6 +409,24 @@ and a few new ones, which repeats the reply under any template) and
 ```bash
 NINFER_STOP_ARTIFACT=$PWD/out/qwen3_8_27b.ninfer NINFER_STOP_CONTEXT_CACHE=hybrid \
   NINFER_STOP_SPECULATIVE=mtp ctest --test-dir build -R ninfer_engine_stop_string_real_test \
+  --output-on-failure
+```
+
+`ninfer_engine_session_digest_real_test` checks, for any model family, that the session a
+finished reply reports is the one its context-cache cell keeps: replies that output limits of
+`NINFER_DIGEST_TOKENS` (24) to 35 tokens end, in every position of a speculative round, report the
+digest of the prompt and of every generated token but the last, `slot_states()` lists that session
+under the reply's slot at that depth, and a save guarded by the reply's digest writes it; a reply
+that a stop string ends reports what its cell keeps as well. `NINFER_DIGEST_ARTIFACT` names the
+artifact, and the test is skipped without it; `NINFER_DIGEST_NGRAM_TABLE` names a table artifact
+(`off` runs the model without its table), `NINFER_DIGEST_SPECULATIVE=mtp`, `dflash`, `dflash2`,
+`dspark` or `lookup` decodes in speculative rounds (`NINFER_DIGEST_DRAFTS` tokens, 3 by default),
+and `NINFER_DIGEST_DEVICES=0,1` with `NINFER_DIGEST_TENSOR_PARALLEL=1` divides the model over two
+devices:
+
+```bash
+NINFER_DIGEST_ARTIFACT=$PWD/out/qwen4_35b_a3b.ninfer NINFER_DIGEST_NGRAM_TABLE=off \
+  NINFER_DIGEST_SPECULATIVE=mtp ctest --test-dir build -R ninfer_engine_session_digest_real_test \
   --output-on-failure
 ```
 

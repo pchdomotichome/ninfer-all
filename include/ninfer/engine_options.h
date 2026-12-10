@@ -53,12 +53,12 @@ struct SpeculativeOptions {
     SpeculativeBackend backend = SpeculativeBackend::None;
     // Startup-fixed K: MTP, DFlash and DFlash2 1..15 (query width K+1).
     std::uint32_t draft_tokens = 0;
-    // Qwen3.8-Flash-Next: MTP ends drafting and verification at the first draft whose absolute
-    // probability is at or below this floor; DFlash2 verifies through the first draft whose
+    // Flash-Next and Gemma 4 MTP verify through the first draft whose absolute probability
+    // is at or below this floor. Flash-Next DFlash2 verifies through the first draft whose
     // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
-    // when the Engine chooses MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
+    // when the Engine chooses Flash-Next MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
     // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
@@ -80,6 +80,15 @@ struct SpeculativeOptions {
     // head is weakest -- output that repeats the input. Used as a draft source alongside the
     // configured backend, preferred whenever it finds a match.
     std::uint32_t lookup_ngram = 0;
+    // The most tokens a context lookup proposes a round (--lookup-draft-tokens), apart from the
+    // drafter's draft_tokens: a round verifies as many drafts as its rows propose, a lookup's up
+    // to this width and a drafter's up to its own. 0 leaves it to the Engine:
+    // kAutomaticLookupDraftTokens on Qwen3.8-Flash-Next's family, Gemma 4 and Flint,
+    // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash. A verification wider
+    // than eight tokens runs other kernels, whose sums can round differently from plain
+    // decoding's. Qwen3.5-core models propose copies past the drafter's window with
+    // ngram_draft_tokens instead.
+    std::uint32_t lookup_draft_tokens = 0;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
     // drafter adapts a lone request's round the same way.
@@ -106,8 +115,13 @@ struct SpeculativeOptions {
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
     // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
     // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round, with its MTP block
-    // also where the artifact carries a DFlash2 drafter; Gemma 4 with host or
-    // disk experts with its assistant, kAutomaticDraftTokens a round; Inkling 2 at
+    // also where the artifact carries a DFlash2 drafter, its MTP rounds at max_concurrency 1 on one
+    // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
+    // them unless lookup_ngram is set; Flint at max_concurrency
+    // 1 by a context lookup of kAutomaticLookupNgram tokens unless lookup_ngram is set; Gemma 4
+    // with its assistant, kAutomaticDraftTokens a round with host or disk experts; its 26B-A4B
+    // also takes kAutomaticDeviceDraftTokens beside the context lookup with device experts at
+    // max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
     // kAutomaticDSparkMinP; others run without drafts. options() report the backend.
@@ -119,6 +133,9 @@ struct SpeculativeOptions {
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
     static constexpr float kAutomaticDSparkMinP                = 0.5F;
+    static constexpr std::uint32_t kAutomaticLookupDraftTokens = 7;
+    static constexpr std::uint32_t kNarrowLookupDraftTokens    = 3;
+    static constexpr std::uint32_t kAutomaticLookupNgram       = 8;
 };
 
 enum class DiagnosticLevel : std::uint8_t {
@@ -275,6 +292,10 @@ struct ContextCacheOptions {
     std::size_t host_cache_reserve_bytes  = std::size_t{3} << 30;
     std::optional<std::size_t> host_cache_max_bytes;
     std::optional<std::uint32_t> host_cache_percent;
+    // The families that keep whole state images (every one but the Qwen3.5 core, whose cache
+    // shares its KV blocks already): a later image of one conversation takes the host pages of the
+    // prefix an earlier one saved and copies only the rest. Unset: on for those families.
+    std::optional<bool> host_cache_sharing;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
     // host-cache budget raises the anchor count within the state inventory it funds.
     std::optional<std::uint32_t> max_private_continuations;

@@ -1506,8 +1506,9 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         options.host_embedding ? artifact::Residency::Mapped : artifact::Residency::Device);
     std::vector<std::string> head_uses{"text/final_hidden"};
     if (mtp_config) { head_uses.emplace_back("mtp/final_hidden"); }
+    if (dflash2_config && !options.proposal) { head_uses.emplace_back("dflash2/final_hidden"); }
     if (tensor_parallel) {
-        // Every rank projects its rows of the head, for the text and for the MTP block's drafts,
+        // Every rank projects its rows of the head for the text and the shared draft heads,
         // in proportion to the split and ending on the head's stored row bounds and on whole
         // 128-row tiles of a GGUF head's matrix product. A prompt pass with logits of hundreds of
         // positions projects them with the whole head on rank 0 instead (below): gathering the
@@ -1526,8 +1527,6 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
         }
         head_uses = {"text/final_hidden"};
     }
-    // DFlash2 drafts project through the whole head, on the first device under tensor parallelism.
-    if (dflash2_config) { head_uses.emplace_back("dflash2/final_hidden"); }
     weights.output_head = b.parameter("text/output_head", {config.vocab_size, config.hidden_size},
                                       std::move(head_uses));
     weights.final_mixer = bind_hc(b, config, "text/final_mixer/", false);
@@ -1623,11 +1622,14 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
                 bind_proposal(b, config, resources.public_token_count, "dflash2/final_hidden");
         }
     }
-    // The tower stays on rank 0, with the token embedding its output joins.
+    // The tower stays on rank 0, with the token embedding its output joins, or in pinned host
+    // memory when streamed through an overlay window (--vision-residency overlay).
     std::optional<qwen3_5::VisionWeights> vision_weights;
     if (vision_config) {
+        const auto vision_residency =
+            options.vision_overlay ? artifact::Residency::Pinned : artifact::Residency::Device;
         vision_weights = qwen3_5::loading::bind_vision(b, *vision_config, config.hidden_size,
-                                                       artifact::Residency::Device);
+                                                       vision_residency);
     }
 
     // The stage split: what was asked, or the even split of the bytes each device would hold.
@@ -1711,6 +1713,11 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
          .device_shortage_hint =
              qwen3_5::loading::device_experts_hint(options.experts, !config.dense())});
     auto bound   = qwen3_5::loading::resolve_weights(std::move(pending), backing);
+    std::optional<qwen3_5::VisionOverlayLayout> vision_overlay;
+    if (vision_weights && options.vision_overlay) {
+        vision_overlay = qwen3_5::loading::vision_overlay_layout(*vision_weights, bound,
+                                                                 backing.pinned_block());
+    }
     LoadOptions settled = options;
     settle_host_experts(weights, mtp_weights, bound, settled, backing);
     auto model           = std::unique_ptr<Model>(
@@ -1720,6 +1727,7 @@ std::unique_ptr<Model> load_model(const artifact::Reader& reader, const LoadOpti
     model->replicas_       = qwen3_5::AuxiliaryReplicas(model->bound_, device);
     model->vision_config_  = std::move(vision_config);
     model->vision_weights_ = std::move(vision_weights);
+    model->vision_overlay_ = std::move(vision_overlay);
     model->mtp_config_     = std::move(mtp_config);
     model->mtp_weights_    = std::move(mtp_weights);
     model->dflash2_config_  = std::move(dflash2_config);

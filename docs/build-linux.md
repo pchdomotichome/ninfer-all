@@ -10,10 +10,12 @@ This guide runs NInfer on Linux from the published container image, or builds it
 | `120a` | RTX 50 series and RTX PRO 6000 Blackwell | CUDA 13.1 or newer except 13.2.0 and 13.2.1 ([CUDA toolkits](#cuda-toolkits)) |
 | `80` | A100 class (GA100), an unmeasured compatibility target | CUDA 12.8 or newer |
 | `70` | Tesla V100 (Volta) | CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_70`) |
+| `60`, `61` | Tesla P100 (`60`), GTX 10 series / TITAN X / Tesla P40 / Quadro P-series (`61`) | CUDA 12.8 or 12.9 (CUDA 13 no longer compiles `sm_60`/`sm_61`) |
 | `75` | TITAN RTX and RTX 20 series (Turing), through the [Turing tier](maintainer/build-system.md#turing-tier-75) | CUDA 12.8 or newer |
 
-An `89` or `120a` build does not run on an RTX 3090, only a `70` build runs on a V100, and only
-a `75` build on a Turing card. See [Turing](#turing-sm_75) and [Tesla V100](#tesla-v100-sm_70) for
+An `89` or `120a` build does not run on an RTX 3090, only a `60`/`61` build runs on Pascal, only a
+`70` build runs on a V100, and only a `75` build on a Turing card. See
+[Pascal](#pascal-sm_60-sm_61), [Turing](#turing-sm_75) and [Tesla V100](#tesla-v100-sm_70) for
 what those builds change.
 
 ## CUDA toolkits
@@ -69,7 +71,10 @@ The release pipeline packages Debian 13 images from prebuilt Linux binaries:
 - `ghcr.io/iamwavecut/ninfer-all:cuda13.4`: CUDA 13.4.3 with `75;80;86;89;120a`, including Blackwell.
 
 Each image carries all listed architectures in one executable. Both support mixed-GPU pipelines
-within their architecture set. Choose the variant for your GPUs and installed NVIDIA driver.
+within their architecture set. Choose the variant for your GPUs and installed NVIDIA driver. The
+images carry the driver application profile that runs NInfer on a GeForce card at its P0 memory
+clock ([GeForce memory clocks](gpus.md#geforce-memory-clocks)); a native build installs it from
+`scripts/nvidia-application-profile.json`.
 The host also needs NVIDIA Container Toolkit. For a CUDA 13 host, first check GPU access:
 
 ```bash
@@ -99,7 +104,7 @@ Then install the host compiler and build tools:
 sudo apt-get update
 sudo apt-get install --yes \
   build-essential gcc-13 g++-13 cmake ninja-build pkg-config \
-  meson nasm zlib1g-dev
+  meson nasm zlib1g-dev libzstd-dev
 ```
 
 The build compiles FFmpeg and dav1d (its AV1 decoder) from their release archives and links them
@@ -287,9 +292,59 @@ the [measurements](performance/tesla-v100-2026-10.md#models-on-a-16-gb-card).
 The V100-SXM2-16GB and V100-SXM2-32GB device route profiles are built in; another V100 part
 calibrates at first start, in about nine seconds (see [device profiles](device-profiles.md)).
 
+## Pascal (sm_60, sm_61)
+
+A `61` build runs on consumer, workstation and data-center Pascal GPUs with native `dp4a`
+(GTX 1080 Ti, GTX 1080, GTX 1070/1070 Ti, TITAN X/Xp, Quadro P4000/P5000/P6000, Tesla P40/P4).
+A `60` build targets GP100 (Tesla P100, Quadro GP100), which has native FP16x2 arithmetic and no
+`dp4a`. Both require CUDA 12.8 or 12.9: CUDA 13 removed `sm_60`/`sm_61` support, and configure
+refuses that combination. Configure with `-DCMAKE_CUDA_ARCHITECTURES=61` (or `60`, or a multiarch
+list such as `60;61;70;75;80;86;89` for heterogeneous pipelines with Volta/Turing/Ampere/Ada cards):
+
+```bash
+cmake -S . -B build-sm61 -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda-12.9/bin/nvcc \
+  -DCMAKE_CUDA_HOST_COMPILER="$CUDAHOSTCXX" \
+  -DCMAKE_CUDA_ARCHITECTURES=61 \
+  -DNINFER_BUILD_APPS=ON
+
+cmake --build build-sm61 -j
+```
+
+Pascal has no tensor cores and a fixed 48 KiB per-block shared-memory limit (no >48 KiB dynamic
+shared-memory opt-in), so a Pascal tier build runs dedicated FP32 SIMT routes where Volta uses
+tensor cores or >48 KiB shared memory:
+
+- **Dense projections** of every native format (T2, Q2, Q4, Q5, Q6, Q8, BF16, FP8, NVFP4) up to 64
+  columns run in FP32 SIMT (`src/ops/linear/sm60/sm60_small.cu`) with zero workspace and no FP16
+  saturation; from 65 columns (`NINFER_SM70_CUBLAS_MIN`) they dequantize into 32 MiB slabs and call
+  `cublasGemmEx` with FP32 accumulation. T2 projections at 1–8 columns keep the `dp4a` integer route
+  on `sm_61` (and software emulation on `sm_60`).
+- **GGUF projections and FlashAttention**: `sm_61` keeps NInfer's native `dp4a` MMQ/MMVQ routes
+  (rather than Volta's FP16 tensor-core GGUF paths). GGUF FlashAttention uses a native <=48 KiB FP32
+  SIMT kernel (`src/ops/linear/gguf/ggml_fattn_pascal.cuh`) across all KV formats and head dimensions
+  (`64..512`).
+- **Causal-cache attention**: all 9 supported KV formats (`bf16`, `int8`, `rk8v4`, `rk4v4`,
+  `rk4v4-e8`, `rk2v4-e8`, `fp8`, `nvfp4`, `k8v4`; `bf16p` is rejected) run on <=48 KiB FP32 SIMT
+  prompt (26.1 KiB SMEM) and split-KV small-T (17.4–26.4 KiB SMEM) kernels under
+  `src/ops/softmax_attention/dense/causal_cache/sm60/`, including `Partial=true` for
+  `--tensor-attention positions`.
+- **Multi-GPU & heterogeneous rigs**: homogeneous multi-Pascal setups (`--devices`,
+  `--tensor-parallel`, `--tensor-attention positions`) and heterogeneous Pascal +
+  Volta/Turing/Ampere/Ada rigs share the `cuda12.9` multiarch build (`60;61;70;75;80;86;89`).
+  Mixing Pascal (`sm_60`/`sm_61`, CUDA 12 only) with Blackwell (`sm_120a`, CUDA 13 only) in one
+  process is refused by the launcher because no single CUDA toolkit compiles both targets.
+
+The GTX 1080 Ti (250 W) and Tesla P40 (250 W) device route profiles are built in (55 routed keys
+each); other Pascal cards calibrate once at first start (see [device profiles](device-profiles.md)).
+`sm_61` is verified end-to-end on GTX 1080 Ti and 2× Tesla P40; `sm_60` (Tesla P100) is
+compile-verified only because no `sm_60` host with a CUDA 12.8-compatible driver was available.
+
 ## Build options
 
-Every option below is off by default; a default build runs the tested routes. Pass them to the
+Every setting below differs from its default; a default build runs the tested routes. Pass them to the
 CMake configure command as `-DNAME=VALUE`.
 
 | option | effect |
@@ -298,11 +353,12 @@ CMake configure command as `-DNAME=VALUE`.
 | `NINFER_SFU_SOFTPLUS=ON` | the GDN decay gate's softplus runs on the SFU as well, switching to a log1p series where e^x is below 1/16 |
 | `NINFER_BF16_RESIDUAL_ADD=ON` | BF16 linear projections are added onto the residual in bf16 instead of fp32 |
 | `NINFER_NVCC_SPLIT_COMPILE=N` | nvcc optimizes one translation unit on N threads (`--split-compile`); `0` is every core, which a parallel ninja multiplies by its job count |
+| `NINFER_CUDA_PTX=OFF` | leaves PTX out of the objects, as the release packages do: the build runs only on cards that its listed architectures cover, and the driver compiles nothing for others |
 | `NINFER_PTXAS_VERBOSE=ON` | ptxas reports each kernel's registers and local-memory spills |
 | `NINFER_CUDA_LINEINFO=ON` | nvcc records each kernel's source lines (`-lineinfo`), so `compute-sanitizer` reports name the file and line and Nsight Compute shows the source beside the SASS; the machine code stays the same, and the kernel images grow about 3.5 times, so the packages grow and their modules load more slowly |
 | `NINFER_WEBUI_DIR=PATH` | compiles the WebUI in that directory (an `index.html` or `index.html.gz` at its root) into the server |
 | `NINFER_SM120_NATIVE=ON` | on a `120a` build, compiles upstream's native routes instead of the `mma.sync` path (every `120a` build compiles the FP8 A8 and NVFP4 W4A4 units) |
-| `NINFER_PDL=ON` | on a `120a` build of the `mma.sync` path, launches the Qwen3.5-core decode-graph kernels as programmatic dependents, so a kernel stages its weights while the one before it finishes (the native routes always do; Gemma 4, Flint and Inkling 2 do on every sm_90+ card without the option) |
+| `NINFER_PDL=ON` | on a `120a` build of the `mma.sync` path, launches the Qwen3.5-core decode-graph kernels as programmatic dependents, so a kernel stages its weights while the one before it finishes (the native routes always do; Gemma 4, Flint, Inkling 2 and the Flash-Next family do on every sm_90+ card without the option) |
 | `NINFER_TMA_STAGING=ON` | passes the NVFP4 TMA descriptors through device memory with a capturable staging kernel, as Windows builds must, so that path can be tested on Linux (`120a`) |
 | `NINFER_MULTICALL=ON` | Linux: links `ninfer`, `ninfer-serve`, `ninfer-calibrate` and `ninfer-perplexity` into one executable, `apps/ninfer-multicall`, with the four names as symlinks to it, so the kernel image (about 0.5 GB per architecture) is there once instead of four times; the container image is built this way |
 | `NINFER_MEDIA_SOURCES_DIR=PATH` | reads the release archives `cmake/MediaSources.cmake` pins (FFmpeg and dav1d on Linux, Mbed TLS everywhere) from that directory instead of `third_party/media-sources` (`scripts/fetch-media-sources.sh PATH` fills it) |
@@ -318,20 +374,25 @@ At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchr
 
 `scripts/` holds the download script, the launcher and the packager, each with a Windows twin.
 The download script saves models under `scripts/models` by default and checks their size and
-SHA-256:
+SHA-256. Its keys are in `scripts/model-catalog.txt` (`--list` prints them): the README's models,
+their n-gram tables and the official artifacts, each at a pinned revision. A key brings what it
+needs: a model its n-gram table, an adapter its base model.
 
 ```bash
+./scripts/download-model.sh --list
 ./scripts/download-model.sh qwen38-27b
-./scripts/download-model.sh qwen36-35b-a3b
-./scripts/download-model.sh qwen36-27b
+./scripts/download-model.sh qwen4-35b-a3b-ud-iq4_xs
 ```
 
-Set `NINFER_MODEL_DIR` to use another model directory. `run.sh` serves either model, and
+Set `NINFER_MODEL_DIR` to use another model directory. `run.sh` serves `qwen38-27b` and
+`qwen36-35b-a3b` with their measured profiles, and any other model or adapter key with its
+[launch recipe](recipes.md) from `configs/`; options after `--` go to the server.
 `NINFER_MODEL` points it at a model path anywhere:
 
 ```bash
 ./scripts/run.sh qwen38-27b
 ./scripts/run.sh qwen36-35b-a3b
+./scripts/run.sh qwen4-35b-a3b-ud-iq4_xs -- --max-context 131072
 NINFER_MODEL=/path/to/qwen3_8_27b.ninfer ./scripts/run.sh qwen38-27b int8
 ```
 

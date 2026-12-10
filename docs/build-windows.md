@@ -11,7 +11,7 @@ this guide is for a checkout.
 build and of an `86` build with Visual Studio 2022 (MSVC 14.44) and CUDA 12.8, the test suite on a
 TITAN RTX (TCC, and WDDM for the virtual-memory tests) and an RTX 3060 (WDDM), run by a contributor.
 This repository has no Windows test host. CI compiles the host code of every translation unit with
-MSVC 14.44 for `70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
+MSVC 14.44 for `60;61;70;75;80;86;89` (CUDA 12.9) and `75;80;86;89;120a` (CUDA 13.4) on each change
 to the build inputs (`scripts/check-host-compile.py`), but that host check builds no device code.
 The separate `Native release` workflow compiles
 and links the release products for two CUDA versions, checks their device images and tests `--help`
@@ -32,7 +32,7 @@ CUDA 13.4 on an RTX 5070 Ti, and `89` builds with CUDA 13.4 on RTX 4090s
 
 - Windows 11 x64 and a recent NVIDIA driver;
 - Visual Studio 2022 with MSVC 19.44 (toolset 14.44, Visual Studio 17.14) and CUDA 12.8 or newer
-  for `75`, `86` and `89`, or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
+  for `75`, `86` and `89` (and CUDA 12.8 or 12.9 for `60`, `61` and `70`), or Visual Studio 2026 with CUDA 13.1 or newer for `120a` except 13.2.0 and 13.2.1
   ([CUDA toolkits](build-linux.md#cuda-toolkits));
 - CMake, Ninja and [vcpkg](https://github.com/microsoft/vcpkg), which provides FFmpeg through
   `vcpkg.json`; the build compiles Mbed TLS, the TLS library of
@@ -95,26 +95,33 @@ repository root: `nvcc` writes `.exp` and `.lib` files next to the output.
 Windows builds differ from Linux builds in three places: they decode PNG images natively (a
 prebuilt FFmpeg tree may have no PNG decoder), they pass the NVFP4 TMA descriptors through device
 memory, since MSVC cannot pass them by value, and WDDM charges pinned host memory against the
-card's memory. Host experts pin only what the GPU's shared memory segment can still lock (DXGI's
-budget, about half the RAM) less 4 GiB, and the automatic host tier of the context cache only what
-is left of it; experts past that are read from the artifact's files. `--expert-host-mib N` replaces
-that budget: the block pins up to `N` MiB until the host refuses a part, and a later startup pin
-may then fail. Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend
-on the memory WSL2 is given, and without it they pin until the host refuses a part, then give up
-to 4 GiB of it back. The host images of Inkling 2, Flint and DeepSeek-V4.1 pin their budget
-(`--host-cache-mib`, 8 GiB by default) at startup in parts of 1 GiB: a part the host refuses gives
-the part before it back, the images keep the rest, and the startup log warns how much the host
-refused. Every Windows build offers `--wddm-evictable-budget`, which sizes the KV cache against
-the card's memory less the weights and a 512 MiB desktop floor instead of what is free at startup,
-and commits the device arenas at startup. Another process that later takes memory makes WDDM page
-some of this process's memory out, which slows generation until it comes back. WDDM may queue a
-device's copies behind one another whatever their streams. The exchange of Flash-Next native host
-experts, which put a host-to-device copy behind a device-side wait for the host, hung under WSL2
-with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
+card's memory, on every card the process uses. Host experts pin only what the GPUs' shared memory
+segments can still lock (DXGI's budget, about half the RAM; with several cards, the one with the
+least room) less 4 GiB, and the automatic host tier of the context cache only what is left of it;
+experts past that are read from the artifact's files. `--expert-host-mib N` replaces that budget:
+the block pins up to `N` MiB until the host refuses a part, and a later startup pin may then fail.
+Under WSL2 host experts read the same budget through `/dev/dxg`; it does not depend on the memory
+WSL2 is given, and without it they pin until the host refuses a part, then give up to 4 GiB of it
+back. The host images of the families with a context cache of their own (Gemma 4,
+Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next's) pin their budget
+(`--host-cache-mib`, 8 GiB by default) only while shared GPU memory keeps 1 GiB for later pins.
+On Windows and WSL2, Qwen3.8-Flash-Next's family pins pages when it stores or restores images.
+The other families pin at startup in parts of 1 GiB. A pin the host refuses gives back at least 1 GiB of
+the pages no image holds; the budget shrinks to the pages that stayed pinned, and the startup log
+warns how much of it could not be pinned. Every Windows build offers `--wddm-evictable-budget`,
+which sizes the KV cache against the card's memory less the weights and a 512 MiB desktop floor
+instead of what is free at startup, and commits the device arenas at startup. Another process that
+later takes memory makes WDDM page some of this process's memory out, which slows generation until
+it comes back. WDDM may queue a device's copies behind one another whatever their streams. The
+exchange of Flash-Next native host experts, which put a host-to-device copy behind a device-side
+wait for the host, hung under WSL2 with queued copies; it uses mapped host memory and a copy kernel on Windows and under WSL2
 ([native host banks](qwen3-8-flash-next.md#the-expert-cache)). GGUF host experts with staged
 misses, whose service copies the missing experts while a replayed layer waits for them on the
-device, hung while the warm-up prepared the CUDA Graphs on Windows; on Windows and under WSL2 the
-service copies a decode or verification call's experts with a kernel that reads them in place
+device, hung while the warm-up prepared the CUDA Graphs on Windows, and so did a copy kernel the
+service launched beside that wait on some drivers (591.59 on an RTX 3060). On Windows and under
+WSL2 the service only lists a decode or verification call's copies in pinned memory: a kernel that
+the call runs after its cached experts waits on the device for the list and copies the experts
+from where they are, so the service submits no device work
 (`NINFER_MISS_COPY_KERNEL=0` forces the copy engine, `1` the kernel on any driver). The pinned
 expert block is registered as mapped, and kernels read it at the device address CUDA gives each
 registered part: under WDDM that address may differ from the host's, and an RTX 4090 D faulted
@@ -179,9 +186,11 @@ The other build options are in the [Linux guide](build-linux.md#build-options).
 ## Run
 
 `scripts\download-model.bat qwen38-27b` fetches the pinned official Qwen3.8-27B artifact and checks
-its size and SHA-256 (`qwen36-27b` and `qwen36-35b-a3b` work the same way), and
-`scripts\run.bat qwen38-27b` serves it with the measured profile; the profiles and their overrides
-are in [launcher profiles](maintainer/launcher-profiles.md). Any other artifact starts with
+its size and SHA-256, and `scripts\run.bat qwen38-27b` serves it with the measured profile; the
+profiles and their overrides are in [launcher profiles](maintainer/launcher-profiles.md). Every key
+of `scripts\model-catalog.txt` (`download-model.bat --list`) downloads the same way with what it
+needs, and `run.bat` serves any of its models with its file in `configs\`, options after `--`
+going to the server. Any other artifact starts with
 `ninfer-serve.exe` and the flags the [launch recipes](recipes.md) give for it, on the command line
 or from their file in `configs\`, for example:
 
@@ -202,7 +211,7 @@ The `Native release` workflow builds two single-CUDA x64 packages with VS 2022 a
 
 | Toolkit | Device images available to each executable |
 |---|---|
-| CUDA 12.9.2 | `70;75;80;86;89` (Volta through Ada) |
+| CUDA 12.9.2 | `60;61;70;75;80;86;89` (Pascal through Ada) |
 | CUDA 13.4.3 | `75;80;86;89;120a` (Turing through consumer Blackwell) |
 
 Each Toolkit compiles its release objects in eight jobs. Every CUDA object retains the complete
@@ -212,16 +221,13 @@ both Toolkits. Each runner uses two compiler processes with two nvcc optimizatio
 to limit the memory pressure observed on the four-CPU Windows runners. This does not establish
 a bound on compilation time for the largest individual source files.
 
-Windows release builds set `NINFER_CUDA_PRUNE_PTX=ON`. NVIDIA's `nvprune` removes PTX from
-the CUDA static archives before linking, retaining machine code for every listed GPU architecture.
-This reduces the image size without recompiling cached objects. These packages do not provide
-PTX fallback for GPUs that cannot run any of their machine-code images. Local builds retain PTX
-by default; enabling this option requires the Toolkit's `nvprune` component.
+Release builds set `NINFER_CUDA_PTX=OFF`: their objects hold machine code only, and the packages
+run on the cards their launchers list. Local builds embed PTX by default
+([build system](maintainer/build-system.md#builds-of-several-architectures)).
 
 The workflow also sets `NINFER_WINDOWS_KERNEL_DLL=ON`: the GGML kernels and the INT8-family
 small-T attention units reside in `ninfer_kernels.dll` inside the selected backend directory.
-The DLL carries the same architecture set. Its GGML objects retain their PTX; the attention units
-come from a pruned archive like the other CUDA archives. The split keeps every PE image within
+The DLL carries the same architecture set. The split keeps every PE image within
 what Windows loads: the loader refuses an image whose `SizeOfImage` exceeds `0x77000000`
 (1904 MiB) with error 193, although the linker accepts up to 2 GiB. In the CUDA 12.9 runtime DLL
 of revision `7a89828a3`, the attention units held 1068 of the 1841 MiB of device code. The DLL
