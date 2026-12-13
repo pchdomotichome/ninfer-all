@@ -805,6 +805,29 @@ void draft_confidence_test(const char* artifact) {
                   "variable-width generation recovers after cancellation");
         }
     }
+    // Qwen4-35B-A3B's device experts draft kAutomaticDeviceDraftTokens a round without --spec,
+    // through the first draft at or below kAutomaticDeviceDraftMinP.
+    const ninfer::artifact::Reader reader(artifact);
+    if (const auto& text = reader.directory().components.at("text").config;
+        text.contains("num_experts") && !text.contains("latent_moe") &&
+        text.value("hidden_size", std::int64_t{0}) == 2048) {
+        using ninfer::SpeculativeOptions;
+        auto o                  = options(artifact);
+        o.devices               = {0};
+        o.max_concurrency       = 1;
+        o.kv_capacity           = ninfer::KvCapacityPolicy::explicit_capacity(4096);
+        o.expert_residency      = ninfer::ExpertResidency::Device;
+        o.speculative.automatic = true;
+        ninfer::Engine engine(o);
+        const auto& resolved = engine.options().speculative;
+        check(resolved.backend == ninfer::SpeculativeBackend::Mtp &&
+                  resolved.draft_tokens == SpeculativeOptions::kAutomaticDeviceDraftTokens &&
+                  resolved.draft_min_p == SpeculativeOptions::kAutomaticDeviceDraftMinP,
+              "A3B's device experts draft with their own width and floor");
+        const auto result = engine.generate(engine.prepare_tokens(input), request(64));
+        check(result.generated_token_ids.size() == 64 && result.speculative.rounds > 0,
+              "A3B's device experts draft at their floor");
+    }
     if (ninfer::artifact::Reader(artifact).directory().components.contains("dflash2")) {
         auto o                = options(artifact, 8);
         o.devices             = {0};
@@ -1229,6 +1252,14 @@ void vision_residency_test(const char* artifact) {
         auto placed             = o;
         placed.vision_residency = residency;
         const bool streamed     = residency == ninfer::VisionResidency::Overlay;
+        // The second prompt crosses the media limit. Its tower reuses the storage
+        // of a KV stage that text filled in the preceding round.
+        if (const char* kv = std::getenv("NINFER_FLASH_NEXT_VISION_STREAM_KV");
+            kv && std::string_view(kv) == "1") {
+            placed.max_context = 32768;
+            placed.kv_capacity = ninfer::KvCapacityPolicy::explicit_capacity(32768);
+            placed.kv_resident_positions = 16384;
+        }
         ninfer::Engine engine(placed);
         for (const auto& input : prompts) {
             const auto start  = std::chrono::steady_clock::now();

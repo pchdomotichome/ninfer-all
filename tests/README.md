@@ -298,7 +298,9 @@ encoded, and the three again beside a text prompt of four chunks;
 `NINFER_FLASH_NEXT_VISION_TOKENS` sets the tokens each decodes (24), `NINFER_FLASH_NEXT_EXPERTS`
 places the experts and
 `NINFER_FLASH_NEXT_VISION_TENSOR_PARALLEL=1` divides the model over `NINFER_FLASH_NEXT_DEVICES`
-(stages otherwise). `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
+(stages otherwise). On one device `NINFER_FLASH_NEXT_VISION_STREAM_KV=1` compares the towers
+with 16,384 resident KV positions at a 32,768 context. The streamed tower shares the staging
+copy's storage with device experts. `NINFER_FLASH_NEXT_NO_NGRAM_TABLE=1` runs any check without the n-gram table,
 for checks that compare two runs of one model.
 `NINFER_FLASH_NEXT_SHARED_ONLY=1` runs the shared-prefix regression alone (the full run runs it
 last but one): a second conversation with the first one's 1,100-token system message resumes from
@@ -313,7 +315,8 @@ of three chunks prefills with `--tensor-parallel` over those devices and decodes
 first is that of the same devices as pipeline stages wherever theirs leads by more than 0.1. Native
 experts refuse tensor parallelism; the test then reports the refusal.
 `NINFER_FLASH_NEXT_CONFIDENCE_ONLY=1` runs the draft-confidence checks alone, one request at a time
-on GPU 0 with host experts; `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
+on GPU 0 with host experts (with Qwen4-35B-A3B also one with device experts, which must take their
+own automatic width and floor and draft); `NINFER_FLASH_NEXT_CONFIDENCE_BATCHED=1` adds three concurrent requests
 whose rows verify at their own widths (with logprobs, at the round's width), with host experts when
 `NINFER_FLASH_NEXT_DEVICES` names one device and resident on two. Each request is reported as SAME
 or DIFF against plain batched decoding: with host experts a verification of more than eight columns

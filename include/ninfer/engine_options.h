@@ -58,7 +58,8 @@ struct SpeculativeOptions {
     // selector confidence is at or below it. Inkling 2's DSpark drafter (and DSpine on the families
     // with a core of their own) verifies through the first draft whose drafter probability is at or
     // below it. Zero keeps the full window. Unset keeps it with --spec, and is kAutomaticDraftMinP
-    // when the Engine chooses Flash-Next MTP (automatic), kAutomaticDFlash2MinP when it chooses DFlash2 and
+    // when the Engine chooses Flash-Next MTP (automatic; kAutomaticDeviceDraftMinP for
+    // Qwen4-35B-A3B's device experts), kAutomaticDFlash2MinP when it chooses DFlash2 and
     // kAutomaticDSparkMinP when it chooses Inkling 2's DSpark.
     std::optional<float> draft_min_p;
     // DeepSeek-V4.1 DSpark: verify a round's drafts up to the first its confidence head scores below
@@ -83,11 +84,11 @@ struct SpeculativeOptions {
     // The most tokens a context lookup proposes a round (--lookup-draft-tokens), apart from the
     // drafter's draft_tokens: a round verifies as many drafts as its rows propose, a lookup's up
     // to this width and a drafter's up to its own. 0 leaves it to the Engine:
-    // kAutomaticLookupDraftTokens on Qwen3.8-Flash-Next's family, Gemma 4 and Flint,
-    // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash. A verification wider
-    // than eight tokens runs other kernels, whose sums can round differently from plain
-    // decoding's. Qwen3.5-core models propose copies past the drafter's window with
-    // ngram_draft_tokens instead.
+    // Qwen3.8-Flash-Next uses 31 on a single sequence with exact wide verification
+    // (up to 63 when explicitly requested, for sustained copies from the prompt).
+    // Otherwise kAutomaticLookupDraftTokens on this family, Gemma 4 and Flint,
+    // kNarrowLookupDraftTokens on Inkling 2, DeepSeek-V4.1 and Hy4-Flash.
+    // Qwen3.5-core models use ngram_draft_tokens to copy past the drafter's window.
     std::uint32_t lookup_draft_tokens = 0;
     // MTP only; Adaptive verifies 1..draft_tokens drafts per round (Qwen3.8-Flash-Next: a lone
     // request's round; a round of several drafts up to kAutomaticDraftTokens). Inkling 2's DSpark
@@ -114,7 +115,8 @@ struct SpeculativeOptions {
     // kAutomaticDraftMinP, a round of several requests with a CPU share verifying at most the
     // tokens of the widest call the CPU shares (64 with GGUF host experts), Edge0's form also with
     // device experts at max_concurrency 1, Qwen4-35B-A3B also with device experts at
-    // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round, with its MTP block
+    // max_concurrency 1 on one device, kAutomaticDeviceDraftTokens a round ending at the first
+    // draft at or below kAutomaticDeviceDraftMinP, with its MTP block
     // also where the artifact carries a DFlash2 drafter, its MTP rounds at max_concurrency 1 on one
     // device, device or host experts, with a context lookup of kAutomaticLookupNgram tokens beside
     // them unless lookup_ngram is set; Flint at max_concurrency
@@ -129,6 +131,7 @@ struct SpeculativeOptions {
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticDeviceDraftTokens = 2;
     static constexpr float kAutomaticDraftMinP                 = 0.5F;
+    static constexpr float kAutomaticDeviceDraftMinP           = 0.8F;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
     static constexpr float kAutomaticDFlash2MinP               = 0.7F;
     static constexpr std::uint32_t kAutomaticDSparkTokens      = 3;
@@ -604,6 +607,8 @@ struct EngineOptions {
     HybridExpertOptions hybrid_experts;
     // Qwen3.8-Flash-Next only.
     NgramTableOptions ngram_table;
+    // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
+    std::uint32_t kv_page_budget_mib = 0;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest
@@ -783,6 +788,7 @@ struct EngineOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video             = false;
     CudaGraphMode cuda_graph_mode          = CudaGraphMode::Auto;
     // Explicit total CUDA Graph driver-state allowance in bytes; zero keeps the
     // computed per-profile allowance.

@@ -63,6 +63,7 @@ struct Options {
     bool enable_vision  = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video                     = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4     = false;
@@ -100,6 +101,9 @@ struct Options {
     std::vector<StopString> stop_strings;
     // --bad-word: text the reply never contains (ExecutionOptions::bad_words).
     std::vector<std::string> bad_words;
+    // --banned-script: scripts whose letters the reply never contains
+    // (ExecutionOptions::banned_scripts), normalized.
+    std::vector<std::string> banned_scripts;
 
     // Omitted fields are resolved from the loaded model and rendered prompt mode by Engine.
     SamplingOverrides sampling;

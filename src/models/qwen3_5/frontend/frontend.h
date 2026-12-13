@@ -36,6 +36,7 @@ struct FrontendOptions {
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing instead of being rejected. Zero leaves the artifact's pixel ceilings.
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video             = false;
     // End-of-thinking message injected when a request hits its thinking budget. Empty
     // preserves the built-in canonical control suffix; a message lacking the canonical
     // </think> close serialization gets it appended at startup.
@@ -154,7 +155,8 @@ public:
                         const OutputOptions& output               = {},
                         const ThinkingControlOptions& thinking    = {},
                         const StructuredOutputOptions& structured = {},
-                        std::span<const std::string> bad_words    = {}) const;
+                        std::span<const std::string> bad_words    = {},
+                        std::span<const std::string> banned_scripts = {}) const;
     [[nodiscard]] const StopPolicy& default_stop_policy() const noexcept;
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     // Publishes the resolved long-anchor count. Startup builds the frontend before the sequence

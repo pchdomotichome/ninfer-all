@@ -108,6 +108,8 @@ struct ServeOptions {
     std::optional<std::uint64_t> expert_cache_bytes;
     HybridExpertOptions hybrid_experts;
     NgramTableOptions ngram_table;
+    // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
+    std::uint32_t kv_page_budget_mib = 0;
     std::optional<std::uint32_t> kv_resident_positions; // Flash-Next: --kv-resident
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
     bool kv_cache_automatic                = false; // no --kv-dtype (EngineOptions::kv_cache_automatic)
@@ -127,6 +129,7 @@ struct ServeOptions {
     bool enable_vision      = false;
     VisionResidency vision_residency       = VisionResidency::Resident;
     std::uint32_t vision_max_merged_tokens = 16384;
+    bool vision_adaptive_video                  = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4         = false;
@@ -231,6 +234,9 @@ struct ServeOptions {
     // ui_settings, which llama.cpp's WebUI applies as its defaults. Empty without the option.
     std::string ui_settings;
     bool structured_output = false; // accept JSON/JSON Schema constrained requests
+    // --banned-script (repeatable): the scripts whose letters the reply to a request that names
+    // none (banned_scripts) never contains, normalized; needs structured_output. Empty bans none.
+    std::vector<std::string> banned_scripts;
     bool concurrent_prefill = false; // admit to free lanes while other requests prefill
     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
     bool recover_invariant_failures = false;

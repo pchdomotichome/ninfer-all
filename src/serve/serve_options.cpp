@@ -11,6 +11,7 @@
 #include "product/rope_yarn_options.h"
 #include "product/tensor_split_options.h"
 #include "product/speculative_options.h"
+#include "text/banned_scripts.h"
 
 #include <nlohmann/json.hpp>
 
@@ -375,6 +376,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                resuming the model (also per suspend request)\n"
            "\n"
            "KV CACHE\n"
+           "  --kv-page-budget N            Inkling 2: pool full-attention KV in N MiB\n"
+           "                                (quantized KV, default 0: separate caches)\n"
            "  --kv-capacity N|auto          shared KV capacity in tokens (default auto with\n"
            "                                the hybrid prefix cache, --max-context with the\n"
            "                                checkpoint catalog up to 8 requests, auto past\n"
@@ -605,9 +608,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                proposal would be (default 0: off; without\n"
            "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
-           "                                from --draft-tokens: 1..15, 1..7 where a family\n"
-           "                                verifies at most 7 (default 7; 3 on Inkling 2,\n"
-           "                                DeepSeek-V4.1 and Hy4-Flash)\n"
+           "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
+           "                                (past 15 one request of device experts on one\n"
+           "                                device), 1..7 where a family verifies at most 7\n"
+           "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
+           "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
@@ -619,6 +624,8 @@ std::string serve_usage_text(const char* argv0) {
            "                                with no device Vision memory, and caps\n"
            "                                --vision-max-merged at 256 unless given\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
+           "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
+           "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
            "                                (default 16384); larger media is downscaled\n"
            "  --media-cache-mib N           retained prepared media (default 1024; 0\n"
@@ -690,6 +697,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                regex, choice, GBNF) and strict tool arguments;\n"
            "                                reserves the grammar masks and adds a grammar\n"
            "                                stage to every DFlash round\n"
+           "  --banned-script NAME          a Unicode script (Han, Hiragana, Katakana,\n"
+           "                                Hangul, CJK, ...) whose letters the reply to a\n"
+           "                                request without banned_scripts never contains;\n"
+           "                                repeatable; needs --structured-output\n"
            "  --unconstrained-response-format\n"
            "                                without --structured-output, generate such a\n"
            "                                request unconstrained instead of refusing it\n"
@@ -883,6 +894,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         if (arg == "--max-context") {
             options.max_context = static_cast<std::uint32_t>(
                 parse_nonnegative_int(require_value("--max-context"), "max-context"));
+            continue;
+        }
+        if (arg == "--kv-page-budget") {
+            options.kv_page_budget_mib = static_cast<std::uint32_t>(
+                parse_nonnegative_int(require_value("--kv-page-budget"), "kv-page-budget"));
             continue;
         }
         if (arg == "--kv-capacity") {
@@ -1575,6 +1591,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             }
             continue;
         }
+        if (product::switch_option(arg, "vision-adaptive-video",
+                                   [&](bool on) { options.vision_adaptive_video = on; })) {
+            continue;
+        }
         if (arg == "--vision-max-merged") {
             const std::uint64_t merged =
                 parse_u64(require_value("--vision-max-merged"), "vision-max-merged");
@@ -1856,6 +1876,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "webui-mcp-proxy", [&](bool on) { options.webui_mcp_proxy = on; })) {
+            continue;
+        }
+        if (arg == "--banned-script") {
+            options.banned_scripts.push_back(require_value("--banned-script"));
             continue;
         }
         if (arg == "--ui-config-file") {
@@ -2195,6 +2219,16 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (options.prefill_chunk % 128 != 0) {
         throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
     }
+    if (!options.banned_scripts.empty()) {
+        try {
+            options.banned_scripts = text::normalize_banned_scripts(options.banned_scripts);
+        } catch (const std::invalid_argument& e) {
+            throw std::invalid_argument(std::string("--banned-script: ") + e.what());
+        }
+        if (!options.structured_output) {
+            throw std::invalid_argument("--banned-script requires --structured-output");
+        }
+    }
     if (options.unconstrained_response_format && options.structured_output) {
         throw product::OptionConflict(
             {"unconstrained-response-format", "structured-output"},
@@ -2204,6 +2238,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);
+    if (options.vision_adaptive_video && !options.enable_vision) {
+        throw product::OptionConflict({"vision-adaptive-video", "vision"},
+                                      "--vision-adaptive-video requires --vision");
+    }
     if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");

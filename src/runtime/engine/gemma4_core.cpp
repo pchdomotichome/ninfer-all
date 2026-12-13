@@ -1,4 +1,5 @@
 #include "runtime/engine/gemma4_core.h"
+#include "runtime/engine/prefill_policy.h"
 
 #include "artifact/formats.h"
 #include "artifact/reader.h"
@@ -567,6 +568,7 @@ struct Gemma4Core::Request {
     std::uint32_t reused       = 0;
     PrefixReusePath reuse_path = PrefixReusePath::Root;
     std::uint32_t prefilled    = 0;
+    runtime::LookupIndex lookup_index;
     bool decoding              = false;
     bool penalties             = false;
     bool post_thinking         = false;
@@ -608,7 +610,7 @@ struct Gemma4Core::Impl {
         std::vector<TokenId> fed;
         std::vector<TokenId> anchor;
         // runtime::lookup_draft's copy source, as its distance from the end of `fed`.
-        std::size_t lookup_lag = 0;
+        runtime::LookupCursor lookup_cursor;
         // The media units among fed and anchor.
         std::vector<MediaMark> media, anchor_media;
         models::gemma4::SequenceSnapshot snapshot;
@@ -666,6 +668,8 @@ struct Gemma4Core::Impl {
     bool failed             = false;
     std::uint64_t next_id   = 1;
 
+    // Whether a step of that many requests, all drafting, runs a round or a plain step.
+    runtime::BatchSpeculationGate batch_gate;
     mutable std::mutex stats_mutex;
     RuntimeStats stats;
 
@@ -1588,12 +1592,10 @@ struct Gemma4Core::Impl {
     // The shortest remaining prompt first, so a short or cached request is not held behind a
     // long one; ties go to the earlier request.
     static bool prefills_before(const Request& a, const Request& b) {
-        const auto left = [](const Request& r) {
-            const std::size_t n = r.prompt_tokens.size();
-            return n - std::min<std::size_t>(r.prefilled, n);
+        const auto priority = [](const Request& r) {
+            return PrefillPriority::prompt(r.prompt_tokens.size(), r.prefilled, r.id);
         };
-        if (left(a) != left(b)) { return left(a) < left(b); }
-        return a.id < b.id;
+        return priority(a) < priority(b);
     }
 
     // One prompt chunk or one decode round; false when there was nothing to run (every active
@@ -1711,11 +1713,8 @@ struct Gemma4Core::Impl {
     // rounds per full chunk, proportionally fewer (at least one) before a shorter step, so a short
     // prompt is not held behind a long chunk's worth of decode rounds.
     [[nodiscard]] std::uint32_t decode_rounds_before(const Request& r) const {
-        const std::uint64_t chunk = std::max<std::uint32_t>(
-            instance.executor->options().prefill_chunk, 1);
-        return static_cast<std::uint32_t>(std::max<std::uint64_t>(
-            1, (std::uint64_t(decode_rounds_per_prefill) * prefill_step_tokens(r) + chunk - 1) /
-                   chunk));
+        return prefill_delay(decode_rounds_per_prefill, instance.executor->options().prefill_chunk,
+                             prefill_step_tokens(r));
     }
 
     void push_events(Request& r, models::qwen3_5::PublishedOutput published,
@@ -2469,6 +2468,7 @@ struct Gemma4Core::Impl {
     // it has committed the tokens before the hold.
     void complete_words_rewind(Request& r) {
         const std::uint32_t to = *r.words_rewind;
+        r.lookup_index.reset();
         r.words_rewind.reset();
         auto& executor = *instance.executor;
         Slot& slot     = slots[r.slot];
@@ -2512,6 +2512,7 @@ struct Gemma4Core::Impl {
     // hold that position's window. Otherwise it keeps its live state, which no later prompt
     // continues.
     void rewind_to_hold(Request& r) {
+        r.lookup_index.reset();
         r.stop_rewind = false;
         Slot& slot    = slots[r.slot];
         if (!r.hold_fed || *r.hold_fed >= slot.fed.size()) { return; }
@@ -2690,6 +2691,22 @@ struct Gemma4Core::Impl {
             (steps > 0 && speculates(*request) ? speculative : batch).push_back(request);
         }
         if (alone.empty() && batch.empty() && speculative.empty() && deferred.empty()) { return; }
+        // The decoding requests alone, every one drafting: a step the batch gate times, plain while
+        // plain steps of that many requests commit tokens faster than rounds.
+        const bool batch_gated = deferred.empty() && alone.empty() && batch.empty() &&
+                                 speculative.size() == decoding;
+        if (batch_gated && !batch_gate.speculates(decoding)) {
+            batch.insert(batch.end(), speculative.begin(), speculative.end());
+            speculative.clear();
+        }
+        std::vector<std::pair<std::shared_ptr<Request>, std::size_t>> gated_from;
+        if (batch_gated) {
+            for (const auto* group : {&batch, &speculative}) {
+                for (const auto& request : *group) {
+                    gated_from.emplace_back(request, request->generated.size());
+                }
+            }
+        }
         const auto start = Clock::now();
         if (!deferred.empty()) { sample_deferred(deferred); }
         for (const auto& request : alone) {
@@ -2719,10 +2736,18 @@ struct Gemma4Core::Impl {
         }
         if (!batch.empty()) { plain_step(batch); }
         if (!speculative.empty()) { speculative_round(speculative, steps, lookup_steps); }
+        const double step_seconds = seconds(start, Clock::now());
+        if (batch_gated) {
+            std::size_t tokens = 0;
+            for (const auto& [request, before] : gated_from) {
+                tokens += request->generated.size() > before ? request->generated.size() - before : 0;
+            }
+            batch_gate.observe(decoding, static_cast<std::uint32_t>(tokens), step_seconds);
+        }
         std::lock_guard lock(stats_mutex);
         stats.decode_rounds += 1;
         stats.decode_row_rounds += alone.size() + batch.size() + speculative.size();
-        stats.decode_seconds_total += seconds(start, Clock::now());
+        stats.decode_seconds_total += step_seconds;
     }
 
     // Keeps logits row `row` of `source` for the request until its grammar mask is ready.
@@ -2883,7 +2908,7 @@ struct Gemma4Core::Impl {
                     lookup_steps, max_context - batch[j]->position - 1);
                 const std::uint32_t found = runtime::lookup_draft(
                     ledger, lookup_ngram, room, all_drafts.data() + j * verify_drafts,
-                    slots[batch[j]->slot].lookup_lag);
+                    slots[batch[j]->slot].lookup_cursor, &batch[j]->lookup_index);
                 ledger.pop_back();
                 if (found != 0) {
                     looked_up[j]     = 1;
@@ -3473,6 +3498,10 @@ Gemma4Core::make_request(GroupMember& member, std::optional<std::uint32_t>& budg
     if (!options.execution.bad_words.empty() && !impl_->structured_output) {
         throw std::invalid_argument("bad_words require an Engine started with structured_output");
     }
+    if (!options.execution.banned_scripts.empty() && !impl_->structured_output) {
+        throw std::invalid_argument(
+            "banned_scripts require an Engine started with structured_output");
+    }
     if (pending_deadline == Clock::time_point{}) {
         pending_deadline = submitted + impl_->pending_timeout;
     }
@@ -3570,7 +3599,8 @@ Gemma4Core::make_request(GroupMember& member, std::optional<std::uint32_t>& budg
         impl_->instance.frontend.thinking_control_token_count());
     request->output = impl_->instance.frontend.make_output_session(
         prompt, options.stop, options.output, options.execution.thinking,
-        options.execution.structured_output, options.execution.bad_words);
+        options.execution.structured_output, options.execution.bad_words,
+        options.execution.banned_scripts);
     // Strict tool arguments bring a grammar without a structured final format.
     if (request->output.grammar_state() && !impl_->structured_output) {
         throw std::invalid_argument(

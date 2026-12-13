@@ -552,10 +552,28 @@ int test_bpe_merge_order() {
     const fi::Tokenizer tokenizer({.tokenizer_json         = tokenizer_json,
                                    .tokenizer_config_json  = tokenizer_config_json,
                                    .generation_config_json = R"({"eos_token_id":0})"});
-    return check(tokenizer.encode("aaa") == std::vector<int>{2} &&
-                     tokenizer.encode("aaaa") == std::vector<int>({1, 1}) &&
-                     tokenizer.encode("abc") == std::vector<int>{6},
-                 "priority BPE changed rank or leftmost merge semantics");
+    // Every "aa" precedes "aa" + "a" in rank. With an odd number of bytes
+    // only the last pair can grow to a triple. Check both sides of the short-word limit.
+    int failures = 0;
+    for (const int count : {15, 16, 17, 18}) {
+        const std::string word(static_cast<std::size_t>(count), 'a');
+        std::vector<int> expected(static_cast<std::size_t>(count / 2), 1);
+        if (count % 2 != 0) { expected.back() = 2; }
+        const std::array<std::size_t, 3> cuts{1, 2, word.size()};
+        const auto full = tokenizer.encode_with_boundaries(word, cuts);
+        failures += check(full.input_ids == expected && !full.boundaries[0].exact_frontier &&
+                              full.boundaries[1].exact_frontier == 1 &&
+                              full.boundaries[1].stable_frontier == 0 &&
+                              full.boundaries[2].stable_frontier == expected.size(),
+                          "repeated pairs changed merge order or byte frontiers");
+        expected.resize(3);
+        failures += check(tokenizer.encode(word, {.max_tokens = 3}) == expected,
+                          "the token limit split a word before its merges finished");
+    }
+    return failures + check(tokenizer.encode("aaa") == std::vector<int>{2} &&
+                                tokenizer.encode("aaaa") == std::vector<int>({1, 1}) &&
+                                tokenizer.encode("abc") == std::vector<int>{6},
+                            "priority BPE changed rank or leftmost merge semantics");
 }
 
 int test_boundary_aware_tokenization() {
@@ -665,6 +683,57 @@ RunTokenizer run_tokenizer(bool sentencepiece) {
     return {.tokenizer_json = root.dump(),
             .tokenizer_config_json =
                 nlohmann::json{{"added_tokens_decoder", nlohmann::json::object()}}.dump()};
+}
+
+int test_sentencepiece_symbols() {
+    RunTokenizer fixture   = run_tokenizer(true);
+    auto root              = nlohmann::json::parse(fixture.tokenizer_json);
+    auto& vocab            = root["model"]["vocab"];
+    vocab["\U00020000"]    = 1001;
+    const int space        = vocab.at("\u2581").get<int>();
+    fixture.tokenizer_json = root.dump();
+    const fi::Tokenizer tokenizer(fixture.resources());
+    // The next code point in the same page and one in an empty page fall back to bytes.
+    const std::string text = "\U00020000 \U00020001\U00030000";
+    const std::vector<int> expected{1001, space, 0xf0, 0xa0, 0x80, 0x81, 0xf0, 0xb0, 0x80, 0x80};
+    const std::array<std::size_t, 4> cuts{1, 4, 5, 6};
+    const auto full = tokenizer.encode_with_boundaries(text, cuts);
+    return check(full.input_ids == expected && !full.boundaries[0].exact_frontier &&
+                     full.boundaries[1].exact_frontier == 1 &&
+                     full.boundaries[2].exact_frontier == 2 &&
+                     full.boundaries[3].exact_frontier == 3 && tokenizer.decode(expected) == text,
+                 "SentencePiece changed a supplementary letter, space or byte fallback");
+}
+
+int test_added_token_scan() {
+    int failures = 0;
+    for (const bool sentencepiece : {false, true}) {
+        RunTokenizer fixture = run_tokenizer(sentencepiece);
+        auto root            = nlohmann::json::parse(fixture.tokenizer_json);
+        root["added_tokens"].push_back(added(1001, "<stop>", true));
+        fixture.tokenizer_json = root.dump();
+        const fi::Tokenizer common(fixture.resources());
+        // A partial overlap suppresses the first marker without hiding the next one.
+        constexpr std::array<ninfer::text::ByteSpan, 1> literal{{{3, 4}}};
+        const auto text =
+            common.encode_with_boundaries("x<stop><|im_start|><stop><", {}, {}, literal);
+        auto expected = common.encode("x<stop>", {.parse_added_tokens = false});
+        expected.insert(expected.end(), {1000, 1001});
+        const auto tail = common.encode("<", {.parse_added_tokens = false});
+        expected.insert(expected.end(), tail.begin(), tail.end());
+        failures += check(text.input_ids == expected, "literal overlap changed later added tokens");
+
+        root["added_tokens"].push_back(added(1002, "\t", true));
+        fixture.tokenizer_json = root.dump();
+        const fi::Tokenizer mixed(fixture.resources());
+        const auto letters = mixed.encode("x");
+        std::vector<int> wanted{1002};
+        wanted.insert(wanted.end(), letters.begin(), letters.end());
+        wanted.insert(wanted.end(), {1001, 1002});
+        failures += check(mixed.encode("\tx<stop>\t") == wanted,
+                          "a one-byte marker depends on the byte after it");
+    }
+    return failures;
 }
 
 // Random text of at least `bytes` bytes: letters, whitespace runs, newlines, apostrophe suffixes,
@@ -5149,6 +5218,126 @@ int test_qwen4_chat_template() {
     return failures;
 }
 
+int test_qwen4_native_video_batches() {
+    // The existing 40-frame, 8fps fixture exercises multiple temporal groups.
+    // The two execution envelopes must produce identical model inputs and patch bytes.
+    auto source = resources(qwen4_template_source());
+    FrontendOptions small;
+    small.architecture             = ninfer::models::Architecture::Qwen4Exp;
+    small.max_context              = 262144;
+    small.vision_max_merged_tokens = 1024;
+    small.vision_adaptive_video    = true;
+    FrontendOptions large          = small;
+    large.vision_max_merged_tokens = 4096;
+    FrontendOptions original       = small;
+    original.vision_adaptive_video = false;
+    const Frontend checkpoint      = make_frontend(source, original);
+    const Frontend batched         = make_frontend(source, small);
+    const Frontend whole           = make_frontend(source, large);
+    const std::string bytes =
+        read_file(NINFER_SOURCE_DIR "/examples/cli/media/temporal_events.mp4");
+    ninfer::MessagePart video;
+    video.kind       = ninfer::MessagePartKind::Media;
+    video.media.kind = ninfer::MediaKind::Video;
+    video.media.bytes.assign(bytes.begin(), bytes.end());
+    video.media.media_type = "video/mp4";
+    ninfer::ChatMessage message;
+    message.role = ninfer::ChatRole::User;
+    message.parts.push_back(std::move(video));
+    ninfer::PromptInput input;
+    input.messages.push_back(std::move(message));
+    const auto legacy       = checkpoint.prepare(input);
+    const auto& legacy_data = FrontendFactory::inspect(legacy);
+    const auto counted      = batched.count_tokens(input);
+    const auto a            = batched.prepare(input);
+    const auto b            = whole.prepare(input);
+    const auto& x           = FrontendFactory::inspect(a);
+    const auto& y           = FrontendFactory::inspect(b);
+    int failures = check(x.token_ids == y.token_ids && x.token_types == y.token_types &&
+                             x.positions == y.positions && x.rope_delta == y.rope_delta &&
+                             x.token_ids.size() == counted &&
+                             x.prepare.vision_tokens == y.prepare.vision_tokens &&
+                             x.prepare.vision_tokens > small.vision_max_merged_tokens,
+                         "native video batching changed the model prompt");
+    failures += check(legacy_data.vision_items.size() == 1 &&
+                          legacy_data.prepare.vision_tokens <= small.vision_max_merged_tokens,
+                      "default checkpoint geometry changed");
+    if (y.vision_items.size() != 1 || x.vision_items.size() <= 1) {
+        return failures + check(false, "native Qwen4 video did not split at the workspace limit");
+    }
+    const auto full    = y.media_payloads.front()->span();
+    std::size_t cursor = 0, group = 0;
+    bool identical = true;
+    for (std::size_t i = 0; i < x.vision_items.size(); ++i) {
+        const auto& item   = x.vision_items[i];
+        const auto patches = x.media_payloads[i]->span();
+        identical =
+            identical && x.media_payloads[i]->backing &&
+            x.media_payloads[i]->backing_offset == cursor &&
+            item.patch_count / 4 <= small.vision_max_merged_tokens &&
+            item.grid.height == y.vision_items.front().grid.height &&
+            item.grid.width == y.vision_items.front().grid.width &&
+            item.patch_begin * ninfer::models::qwen3_5::kPreparedVisionPatchFeatures == cursor &&
+            cursor <= full.size() && patches.size() <= full.size() - cursor;
+        if (!identical) { break; }
+        identical = identical && std::equal(patches.begin(), patches.end(), full.begin() + cursor);
+        for (std::size_t j = 0; j < item.timestamps.size(); ++j, ++group) {
+            if (group >= y.vision_items.front().timestamps.size()) {
+                identical = false;
+                break;
+            }
+            const auto& left  = item.token_spans[j];
+            const auto& right = y.vision_items.front().token_spans[group];
+            identical         = identical &&
+                                item.timestamps[j] == y.vision_items.front().timestamps[group] &&
+                                left.begin == right.begin && left.count == right.count;
+        }
+        cursor += patches.size();
+    }
+    failures += check(identical && cursor == full.size() &&
+                          group == y.vision_items.front().timestamps.size(),
+                      "native video batches changed timestamps, token spans or BF16 patch bytes");
+    // A genuinely smaller window must resize, not just split the same patches.
+    FrontendOptions tiny          = small;
+    tiny.vision_max_merged_tokens = 64;
+    const Frontend reduced        = make_frontend(source, tiny);
+    const auto small_prompt       = reduced.prepare(input);
+    const auto& reduced_data      = FrontendFactory::inspect(small_prompt);
+    bool bounded                  = reduced_data.token_ids.size() == reduced.count_tokens(input) &&
+                                    reduced_data.prepare.vision_tokens < x.prepare.vision_tokens;
+    std::vector<double> reduced_times, original_times;
+    for (const auto& item : reduced_data.vision_items) {
+        const auto group_tokens = std::uint64_t(item.grid.height) * item.grid.width / 4;
+        bounded                 = bounded && group_tokens <= tiny.vision_max_merged_tokens / 2 &&
+                                  item.patch_count / 4 <= tiny.vision_max_merged_tokens &&
+                                  item.grid.height % 2 == 0 && item.grid.width % 2 == 0 &&
+                                  item.grid.width > item.grid.height &&
+                                  item.content_digest != x.vision_items.front().content_digest;
+        reduced_times.insert(reduced_times.end(), item.timestamps.begin(), item.timestamps.end());
+    }
+    for (const auto& item : x.vision_items) {
+        original_times.insert(original_times.end(), item.timestamps.begin(), item.timestamps.end());
+    }
+    failures += check(bounded && reduced_times == original_times,
+                      "adaptive resize must respect the area bound and preserve temporal sampling");
+    FrontendOptions short_context = small;
+    short_context.max_context     = 1025;
+    const Frontend limited        = make_frontend(source, short_context);
+    const auto sized              = limited.prepare(input);
+    const auto& clipped           = FrontendFactory::inspect(sized);
+    failures += check(clipped.prepare.vision_tokens <= short_context.max_context * 3 / 4 &&
+                          clipped.prepare.vision_tokens < x.prepare.vision_tokens &&
+                          clipped.token_ids.size() == limited.count_tokens(input),
+                      "adaptive video exceeds the clip budget or disagrees with token counting");
+    const auto repeat = batched.prepare(input);
+    const auto& z     = FrontendFactory::inspect(repeat);
+    failures +=
+        check(z.prepare.media_cache_hits == 1 && z.token_ids == x.token_ids &&
+                  z.positions == x.positions && z.vision_items.size() == x.vision_items.size(),
+              "native video repeat did not reuse the prepared media");
+    return failures;
+}
+
 int test_qwen4_reasoning_close() {
     const Frontend frontend = make_frontend(resources(qwen4_template_source()), false);
     // The reasoning and content `tokens` publish, the execution boundary and the reported close.
@@ -5256,6 +5445,8 @@ int main() {
     failures += test_tokenizer_config_merge();
     failures += test_bpe_merge_order();
     failures += test_boundary_aware_tokenization();
+    failures += test_sentencepiece_symbols();
+    failures += test_added_token_scan();
     failures += test_tokenizer_run_reuse();
     failures += test_tokenizer_run_memo();
     failures += test_rendered_special_tokens();
@@ -5316,6 +5507,7 @@ int main() {
     failures += test_thinking_budget_ignores_quoted_close(frontend);
     failures += test_qwen4_chat_template();
     failures += test_qwen4_reasoning_close();
+    failures += test_qwen4_native_video_batches();
     failures += test_held_close_accounting(frontend);
     failures += test_constrained_close_is_exact(frontend);
     failures += test_structured_thinking_control(frontend);
