@@ -21,6 +21,7 @@
 #include <condition_variable>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <limits>
 #include <mutex>
 #include <new>
@@ -103,6 +104,11 @@ struct CopyRange {
     std::uint64_t begin    = 0;
     std::uint64_t end      = 0;
     std::byte* destination = nullptr;
+};
+
+struct ZeroRange {
+    std::byte* destination = nullptr;
+    std::uint64_t bytes = 0;
 };
 
 // Binds a pipeline rank for a scope, and does nothing at all for the primary one: rank 0 is
@@ -439,6 +445,7 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
     UploadTotals totals;
     const std::size_t rank_count = bases.size();
     std::vector<std::vector<CopyRange>> ranges_by_rank(rank_count);
+    std::vector<std::vector<ZeroRange>> zeroes_by_rank(rank_count);
     std::vector<const DevicePlacement*> transcoded;
     std::vector<const DevicePlacement*> rebased;
     // Bytes of selected pieces that no run fills: the alignment between a small piece's planes,
@@ -450,9 +457,8 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
         }
         std::byte* const destination = bases[placement.rank] + placement.offset;
         if (placement.tail != 0) {
-            const ScopedRank bound(device, placement.rank);
-            check_cuda(ninfer::fill_and_wait(destination + placement.bytes, 0, placement.tail),
-                       "zero a device tail");
+            zeroes_by_rank[placement.rank].push_back(
+                {destination + placement.bytes, placement.tail});
         }
         if (placement.transcode) {
             transcoded.push_back(&placement);
@@ -470,9 +476,7 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
                 covered = checked_add(covered, run.bytes, "selected bytes");
             }
             if (covered < placement.bytes) {
-                const ScopedRank bound(device, placement.rank);
-                check_cuda(ninfer::fill_and_wait(destination, 0, placement.bytes),
-                           "zero a selected piece");
+                zeroes_by_rank[placement.rank].push_back({destination, placement.bytes});
                 zeroed = checked_add(zeroed, placement.bytes - covered, "zeroed bytes");
             }
             for (const SelectedRun& run : runs) {
@@ -542,10 +546,24 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
     // the original single pass, on the original stream, with the original slot pool.
     for (std::size_t rank = 0; rank < rank_count; ++rank) {
         auto& ranges = ranges_by_rank[rank];
-        if (ranges.empty()) { continue; }
-        uploaded_any = true;
+        if (ranges.empty() && zeroes_by_rank[rank].empty()) { continue; }
         const ScopedRank bound(device, rank);
         const cudaStream_t transfer_stream       = device.transfer_stream_for_rank(rank);
+        std::vector<std::unique_ptr<Slot>> slots;
+        // Drain before the staging slots are destroyed, including allocation/error exits.
+        TransferCompletion completion{transfer_stream};
+        // A default-stream memset has no ordering with this nonblocking upload stream. Under
+        // load it can execute after the H2D and erase selected weight bytes. Both operations
+        // belong to the rank's upload queue, including a rank that only needs a zero tail.
+        for (const ZeroRange& range : zeroes_by_rank[rank]) {
+            check_cuda(cudaMemsetAsync(range.destination, 0, range.bytes, transfer_stream),
+                       "zero device upload padding");
+        }
+        if (ranges.empty()) {
+            completion.finish();
+            continue;
+        }
+        uploaded_any = true;
         const std::vector<RepeatedRange> repeats = take_repeated_ranges(ranges);
         const std::vector<ReadSpan> spans        = direct_spans(ranges);
         std::uint64_t aligned_bytes              = 0;
@@ -559,7 +577,6 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             static_cast<std::size_t>(std::min<std::uint64_t>(kSlotBytes, aligned_bytes));
         const auto slot_count = static_cast<std::size_t>(
             std::min<std::uint64_t>(kMaximumSlotCount, 1 + (aligned_bytes - 1) / slot_bytes));
-        std::vector<std::unique_ptr<Slot>> slots;
         // Passes run one after another and free their slots in between, so the process high-water
         // mark is the largest pass, not their sum.
         totals.peak_staging_bytes =
@@ -570,20 +587,42 @@ UploadTotals upload_device_bytes(const Reader& reader, std::span<const DevicePla
             slots.push_back(std::make_unique<Slot>(slot_bytes));
         }
         pin_phase.complete();
-        TransferCompletion completion{transfer_stream};
+        // A slot goes from disk to the transfer stream and back to disk. Only the owner
+        // waits for CUDA events. A reader writes the aligned buffer while the previous
+        // slot uploads. Drain all reads before releasing the slots, even on an error.
+        std::vector<std::future<std::size_t>> reads(slot_count);
         std::size_t next_slot  = 0;
         std::size_t next_range = 0;
         LineBatch lines;
         for (const auto& span : spans) {
+            const auto request_at = [&](std::uint64_t at) {
+                return static_cast<std::size_t>(std::min<std::uint64_t>(
+                    slot_bytes, align_up(span.end - at, kPayloadAlignment, "direct block bytes")));
+            };
+            const bool parallel = span.end - span.begin > slot_bytes;
+            auto ahead = span.begin;
+            std::size_t issue = next_slot;
             for (auto source = span.begin; source < span.end; source += slot_bytes) {
-                auto& slot = *slots[next_slot++ % slot_count];
-                slot.wait();
-                lines.begin(slot, slot_bytes);
+                while (parallel && ahead < span.end && issue - next_slot < slot_count) {
+                    const auto index = issue++ % slot_count;
+                    auto& slot       = *slots[index];
+                    slot.wait();
+                    reads[index] = std::async(
+                        [&reader, file = span.file, at = ahead, destination = slot.data(),
+                         bytes = request_at(ahead)] {
+                            return reader.read_direct(file, at, {destination, bytes});
+                        });
+                    ahead += slot_bytes;
+                }
+                const auto index     = next_slot++ % slot_count;
+                auto& slot           = *slots[index];
                 const auto remaining = span.end - source;
-                const auto request   = static_cast<std::size_t>(std::min<std::uint64_t>(
-                    slot_bytes, align_up(remaining, kPayloadAlignment, "direct block bytes")));
-                const auto received  = reader.read_direct(
-                    span.file, source, {slot.data(), request});
+                const auto request   = request_at(source);
+                if (!parallel) { slot.wait(); }
+                lines.begin(slot, slot_bytes);
+                const auto received = parallel
+                                          ? reads[index].get()
+                                          : reader.read_direct(span.file, source, {slot.data(), request});
                 if (received < std::min<std::uint64_t>(request, remaining)) {
                     throw ArtifactError("direct read ended before the required payload");
                 }

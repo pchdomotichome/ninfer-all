@@ -193,6 +193,9 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + " sizes its own prefill steps; "
                                     "--prefill-stall-budget-ms applies to Qwen3.5-family models");
     }
+    if (options.peer_prefill_span_chunks > 8) {
+        throw std::invalid_argument(family + " peer-prefill span chunks must be in [0,8]");
+    }
     if (options.enable_vision && options.vision_residency == VisionResidency::Cpu) {
         throw std::invalid_argument(family + " runs its Vision tower on the GPU "
                                     "(--vision-residency resident|overlay)");
@@ -222,7 +225,19 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         throw std::invalid_argument(family + " drafts with its MTP block (--spec mtp), its DFlash2 "
                                     "drafter (--spec dflash2) or a DSpine drafter (--spec dspine)");
     }
-    const bool mtp     = speculative.backend == SpeculativeBackend::Mtp;
+    const bool dmtp = speculative.backend == SpeculativeBackend::DMtp;
+    if (dmtp && (speculative.draft_model.empty() || speculative.draft_tokens < 2 ||
+                 speculative.draft_tokens > 7 || speculative.draft_min_p.value_or(0) != 0 ||
+                 speculative.proposal_head == ProposalHead::Optimized ||
+                 speculative.mtp_policy != MtpDraftPolicy::Fixed ||
+                 speculative.ngram_draft_tokens != 0 || speculative.lookup_ngram != 0)) {
+        throw std::invalid_argument("--spec dmtp requires --draft-model, 2 to 7 fixed drafts "
+                                    "and the full head without copy drafting");
+    }
+    if (dmtp && options.max_context > models::qwen4_exp::DmtpModel::max_positions) {
+        throw std::invalid_argument("DMTP supports --max-context up to 262144");
+    }
+    const bool mtp     = dmtp || speculative.backend == SpeculativeBackend::Mtp;
     const bool dflash2 = speculative.backend == SpeculativeBackend::DFlash2;
     const bool dspine  = speculative.backend == SpeculativeBackend::DSpine;
     const bool drafts  = mtp || dflash2 || dspine;
@@ -237,8 +252,8 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     }
     // MTP verifies at most kMaximumSpeculativeRows sequences at once and steps the rest plainly;
     // a block drafter keeps a slot of its own for every sequence.
-    if ((dflash2 || dspine) && options.max_concurrency > kMaximumSpeculativeRows) {
-        throw std::invalid_argument(family + "'s DFlash2 and DSpine drafters run at most " +
+    if ((dflash2 || dspine || dmtp) && options.max_concurrency > kMaximumSpeculativeRows) {
+        throw std::invalid_argument(family + "'s DMTP, DFlash2 and DSpine drafters run at most " +
                                     std::to_string(kMaximumSpeculativeRows) +
                                     " requests at once; --spec mtp drafts past that");
     }
@@ -277,10 +292,10 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
                 : "--lm-head-draft: the artifact stores no proposal head (convert it with "
                   "--proposal)");
     }
-    const bool proposal =
-        stored_proposal && (speculative.proposal_head == ProposalHead::Optimized ||
-                            (speculative.proposal_head == ProposalHead::Auto &&
-                             (mtp || (dflash2 && !options.tensor_parallel))));
+    const bool proposal = !dmtp && stored_proposal &&
+                          (speculative.proposal_head == ProposalHead::Optimized ||
+                           (speculative.proposal_head == ProposalHead::Auto &&
+                            (mtp || (dflash2 && !options.tensor_parallel))));
     if (speculative.lookup_ngram != 0 && !drafts) {
         throw std::invalid_argument("--lookup-ngram requires --spec mtp, dflash2 or dspine");
     }
@@ -370,6 +385,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     install_device_route_profile_for(options, device);
     models::qwen4_exp::LoadOptions load;
     load.artifact     = options.artifact_path;
+    load.experts_per_token = options.hybrid_experts.experts_per_token;
     load.ranks        = device.size();
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
@@ -382,6 +398,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     load.proposal     = proposal;
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
+    if (dmtp) { load.dmtp = speculative.draft_model; }
     if (dspine) { load.dspine = speculative.draft_model; }
     // Tensor parallelism: every layer's mixer heads, routed experts and shared expert (dense Qwen4:
     // MLP rows) divided over the devices, and the head's rows; the MTP block, the DFlash2 drafter
@@ -460,13 +477,17 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     // Flash-Next and Edge0 keep their graphs with host or disk experts on every driver: Edge0's
     // host experts served with them on Windows (#357).
     executor.cuda_graphs = options.cuda_graph_mode != CudaGraphMode::Off;
-    executor.sampled_drafts = options.gumbel_sampling;
+    executor.sampled_drafts = !dmtp && options.gumbel_sampling;
     // The controller of --adaptive-mtp picks each round's steps once the host has the run.
     executor.follow_drafts            = speculative.mtp_policy != MtpDraftPolicy::Adaptive;
     executor.hybrid_experts = options.hybrid_experts;
+    if (options.hybrid_experts.token_alpha) {
+        executor.normalization_top = static_cast<std::int32_t>(text.num_experts_per_tok);
+    }
     executor.vision_max_merged_tokens = options.vision_max_merged_tokens;
     executor.kv_cache                 = options.kv_cache;
-    executor.image_blocks             = options.context_cache.host_cache_sharing.value();
+    executor.image_blocks             = options.context_cache.enabled &&
+                                         options.context_cache.host_cache_sharing.value();
     // Host and disk experts trade device KV for expert slots by default; device experts stream it
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
     // positions with the MTP block, which keeping them resident does not fit).
@@ -595,11 +616,12 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
         spans = line;
     }
     publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                       "%s: %zu stage(s), prompt chunks of %u tokens%s, %s, n-gram table %s, "
-                       "state %.0f MiB, snapshots %.0f MiB, workspace %.0f MiB, expert cache "
-                       "%.0f MiB, CUDA Graphs %.0f MiB",
+                       "%s: %zu stage(s), prompt chunks of %u tokens, peer-prefill span cap %u "
+                       "chunk(s)%s, %s, n-gram table %s, state %.0f MiB, snapshots %.0f MiB, "
+                       "workspace %.0f MiB, expert cache %.0f MiB, CUDA Graphs %.0f MiB",
                        family.c_str(), model->stages().stages(),
                        instance->executor->options().prefill_chunk,
+                       options.peer_prefill_span_chunks,
                        spans.c_str(), mlp_place.c_str(),
                        table_place.c_str(),
                        double(instance->executor->memory().state_bytes) / 1048576.0,
@@ -687,7 +709,7 @@ ConstructedQwen4Exp construct_qwen4_exp(const EngineOptions& options, DeviceCont
     if (drafts) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                            "%s: %s speculative decoding, %u drafts a round%s", family.c_str(),
-                           dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
+                           dmtp ? "DMTP" : dflash2 ? "DFlash2" : (dspine ? "DSpine" : "MTP"),
                            speculative.draft_tokens,
                            proposal ? ", through the proposal head" : "");
         if (lookup_drafts != 0) {
@@ -773,7 +795,8 @@ struct Qwen4ExpCore::Request {
     models::qwen3_5::OutputSession output;
     PromptSummary prompt_summary;
     double prepare_seconds = 0.0;
-    double vision_seconds  = 0.0; // the Vision tower's run over the prompt's media
+    double vision_seconds  = 0.0; // media preparation on the executor, including cache transfers
+    double streamed_seconds = 0.0;
     // A streamed tower (--vision-residency overlay): the items it encoded and the bytes of its
     // blocks they uploaded.
     std::uint32_t streamed_items  = 0;
@@ -829,6 +852,8 @@ struct Qwen4ExpCore::Request {
     // cache on, the state at each goes to the store for them, where a prompt step ends or, with
     // layer-major spans, as a step passes (prompt_step).
     std::vector<std::uint32_t> shared_at;
+    // Last image publication considered before the first prompt step.
+    std::uint64_t seen_publication = 0;
     // The checkpoint of the prompt's last messages among them (MessageCheckpoint), 0 for none.
     std::uint32_t checkpoint_at = 0;
     // Where the prompt departs from what a sequence or the store held when it was admitted (0:
@@ -938,7 +963,10 @@ struct Qwen4ExpCore::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    runtime::VisionEmbeddingCache* const vision_cache;
     const bool reuse_prefixes;
+    // Nonzero fixes the text prefill grid for this Engine, including requests that bypass reuse.
+    const std::uint32_t stable_chunk;
     bool holds_ready = false; // every slot's hold snapshot has its buffers
     const std::uint32_t drafts; // MTP drafts a speculative round proposes; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
@@ -947,7 +975,8 @@ struct Qwen4ExpCore::Impl {
     // Under the automatic drafting with a CPU share of host experts' misses, the widest
     // verification a round runs: the widest call whose misses the CPU shares. 0: no such limit.
     const std::uint32_t round_tokens;
-    const bool device_mtp;
+    const std::uint32_t plain_width;
+    const bool limit_verification_columns;
     // The verification columns a round of two to four DFlash2 requests with device experts keeps
     // within otherwise (round_drafts): eight, the widest call of the GGUF decode kernels; 0 (MTP,
     // host or disk experts) for no limit.
@@ -980,6 +1009,10 @@ struct Qwen4ExpCore::Impl {
     // chunk's worth of prompt while others decode.
     double decode_run = 0;
     std::uint32_t decode_rounds_per_prefill = 1;
+    const std::uint32_t peer_prefill_span_chunks; // options.peer_prefill_span_chunks; 0: off
+    // The short request whose peer-prefill cap span_budget_tokens last logged, by id
+    // (mutable: step sizing is const, and runs on this worker alone).
+    mutable std::uint64_t peer_cap_last_logged = 0;
 
     // Head-device sampling planes, a row per slot; with structured output the grammars' token
     // bitmasks too. The host side is staged in pinned memory: configs, positions, sampled tokens.
@@ -1050,23 +1083,29 @@ struct Qwen4ExpCore::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
-          reuse_prefixes(options.context_cache.enabled), drafts(i.executor->draft_tokens()),
+          vision_cache(options.vision_embedding_cache && options.media_cache_bytes != 0
+                           ? i.frontend.vision_embedding_cache() : nullptr),
+          reuse_prefixes(options.context_cache.enabled),
+          stable_chunk(options.context_cache.stable_prefill ? i.executor->options().prefill_chunk : 0),
+          drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
           verify_drafts(i.executor->verify_tokens()),
           round_tokens(options.speculative.automatic ? i.executor->cpu_share_tokens() : 0),
-          device_mtp(options.speculative.backend == SpeculativeBackend::Mtp &&
-                     options.expert_residency == ExpertResidency::Device),
+          plain_width(i.executor->plain_step_width()),
+          limit_verification_columns(options.speculative.backend == SpeculativeBackend::DMtp ||
+                                     (options.speculative.backend == SpeculativeBackend::Mtp &&
+                                      options.expert_residency == ExpertResidency::Device)),
           round_columns(options.speculative.backend == SpeculativeBackend::DFlash2 &&
                                 options.expert_residency == ExpertResidency::Device
                             ? 8
                             : 0),
-          diagnostics(options.diagnostic_observer),
-          slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
-                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)) {
+                  : std::max<std::uint32_t>(1, i.executor->options().prefill_chunk / 64)),
+          peer_prefill_span_chunks(options.peer_prefill_span_chunks) {
         if (drafts > 0 && options.speculative.mtp_policy == MtpDraftPolicy::Adaptive) {
             mtp_controller.emplace();
             mtp_controller->reset(drafts, 1);
@@ -1399,7 +1438,22 @@ struct Qwen4ExpCore::Impl {
             try {
                 // An admitted prompt shows as running while its first step computes, which
                 // can take as long as the whole prompt.
-                if (admit()) { publish_stats(); }
+                if (admit()) {
+                    if (pin_images_ahead && reuse_prefixes && slots.size() > 1) {
+                        // Each reusable sequence can displace a turn boundary and an endpoint.
+                        // Grow on demand, within the same quarter of the host budget as at startup.
+                        const auto count = std::ranges::count_if(slots, [](const Slot& slot) {
+                            return slot.request && slot.request->reusable;
+                        });
+                        if (count > 1) {
+                            const auto image =
+                                Store::page_rounded(instance.executor->image_bytes(max_context));
+                            store.grow_reserve(std::min<std::uint64_t>(
+                                store.host_budget() / 4, 2 * count * image));
+                        }
+                    }
+                    publish_stats();
+                }
                 worked = step();
                 check_progress();
             } catch (const ops::CpuExpertCancelled&) {
@@ -1466,6 +1520,7 @@ struct Qwen4ExpCore::Impl {
         stats.prefilling_requests   = prefilling;
         stats.decode_ready_requests = decoding;
         stats.device_kv_occupied_tokens = kv_tokens;
+        stats.shared_kv_tokens = instance.executor->shared_kv_tokens();
         stats.ngram_table           = ngram;
         stats.experts               = experts;
     }
@@ -1530,7 +1585,7 @@ struct Qwen4ExpCore::Impl {
         Slot& slot = slots.at(request->slot);
         if (slot.request == request) {
             slot.request = nullptr;
-            forget(slot);
+            clear_session(request->slot);
         }
         complete(request, std::move(error));
     }
@@ -1585,6 +1640,7 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] std::uint32_t furthest_departure(const Request& r) const {
         std::uint32_t most = 0;
         for (const Slot& held : slots) {
+            if (held.request && !held.request->reusable) { continue; }
             most = std::max(most, departure(held.fed, held.media, r));
         }
         for (const auto& image : store.images()) {
@@ -1596,12 +1652,13 @@ struct Qwen4ExpCore::Impl {
     // The state before r.departs (on MessageCheckpoint's grain), kept for the next request of the
     // conversation, which likely keeps the prefix up to there and departs after it, where no
     // checkpoint would serve it: placed where the prompt resumes before that departure.
-    static void place_departure(Request& r, std::uint32_t from) {
+    void place_departure(Request& r, std::uint32_t from) const {
         if (r.departure_at != 0) {
             r.shared_at.erase(std::find(r.shared_at.begin(), r.shared_at.end(), r.departure_at));
             r.departure_at = 0;
         }
-        std::uint32_t at = r.departs / MessageCheckpoint::kGrain * MessageCheckpoint::kGrain;
+        const auto grain = stable_chunk ? stable_chunk : MessageCheckpoint::kGrain;
+        std::uint32_t at = r.departs / grain * grain;
         for (const MediaMark& mark : r.media) {
             if (at > mark.begin && at < mark.begin + mark.count) { at = mark.begin; }
         }
@@ -1616,6 +1673,46 @@ struct Qwen4ExpCore::Impl {
         r.shared_at.insert(std::upper_bound(r.shared_at.begin(), r.shared_at.end(), at), at);
     }
 
+    // Two concurrent prompts can branch inside the same message (for example after
+    // an agent's tools and repository instructions). Neither may have fed a token yet.
+    // With a fixed grid the last complete chunk before the fork is safe for both readers.
+    void share_prompt(Request& r) {
+        if (!reuse_prefixes || !r.reusable || r.branches || !store.enabled() ||
+            !r.media.empty() || !instance.executor->options().image_blocks) { return; }
+        for (auto& slot : slots) {
+            if (!slot.request || slot.request.get() == &r) { continue; }
+            auto& peer = *slot.request;
+            if (peer.decoding || !peer.reusable || peer.branches || !peer.media.empty() ||
+                peer.loop_cd_off != r.loop_cd_off || drafts_for(peer) != drafts_for(r)) { continue; }
+            const auto fork = departure(peer.prompt_tokens, peer.media, r);
+            const auto at   = stable_chunk ? fork / stable_chunk * stable_chunk : fork;
+            if (at < kMinStoredTokens || at >= r.anchor_at || at >= peer.anchor_at ||
+                at <= std::max(r.prefilled, peer.prefilled)) { continue; }
+            const auto nearby = [at](const Request& q) {
+                return std::ranges::any_of(q.shared_at, [at](std::uint32_t cut) {
+                    return cut != at && std::max(cut, at) - std::min(cut, at) <
+                                            MessageCheckpoint::kSeparation;
+                });
+            };
+            if (nearby(r) || nearby(peer)) { continue; }
+            for (auto* q : {&r, &peer}) {
+                auto& cuts = q->shared_at;
+                const auto where = std::lower_bound(cuts.begin(), cuts.end(), at);
+                if (where == cuts.end() || *where != at) { cuts.insert(where, at); }
+            }
+        }
+    }
+
+    bool waiting_for(const Request& r, const Request& peer) const {
+        if (!reuse_prefixes || !r.reusable || !peer.reusable || r.loop_cd_off != peer.loop_cd_off ||
+            (drafts_for(r) && !drafts_for(peer))) { return false; }
+        const auto cut = store.next_frontier(r.shared_at, r.prefilled, r.reused);
+        return cut != 0 && peer.prefilled < cut &&
+               std::binary_search(peer.shared_at.begin(), peer.shared_at.end(), cut) &&
+               std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + cut,
+                          peer.prompt_tokens.begin());
+    }
+
     // The reuse path of an anchor at the request's anchor_at: its turn closure before the prompt's
     // end, else the end, which the template keeps for a next turn.
     static PrefixReusePath anchor_path(const Request& r) {
@@ -1625,9 +1722,12 @@ struct Qwen4ExpCore::Impl {
 
     [[nodiscard]] std::uint32_t reuse(const Slot& slot, const Request& prompt) const {
         const auto s = static_cast<std::uint32_t>(&slot - slots.data());
-        if (!reuse_prefixes || instance.executor->loop_cd_off(s) != prompt.loop_cd_off) {
+        if (!reuse_prefixes || !prompt.reusable ||
+            instance.executor->loop_cd_off(s) != prompt.loop_cd_off) {
             return 0;
         }
+        // A live endpoint can include decode tokens, even when its length is chunk-aligned.
+        if (stable_chunk) { return prefix_reuse(slot.anchor, slot.anchor_media, prompt); }
         return std::max(prefix_reuse(slot.fed, slot.media, prompt),
                         prefix_reuse(slot.anchor, slot.anchor_media, prompt));
     }
@@ -1653,10 +1753,12 @@ struct Qwen4ExpCore::Impl {
                    (run->cd_reference_first ? "f" : "p");
         }
         return std::string("qwen4_exp-image3-") +
+               (stable_chunk ? "fixed" + std::to_string(stable_chunk) + "-" : "") +
                (options.context_cache.host_cache_sharing.value() ? "blocks-" : "") + id + loop +
                "-kv" +
                std::to_string(static_cast<int>(options.kv_cache)) +
                (options.speculative.backend == SpeculativeBackend::DFlash2 ? "-dflash2" : "") +
+               (instance.model->dmtp() ? "-dmtp-" + instance.model->dmtp()->artifact_hex : "") +
                (instance.model->dspine() != nullptr
                     ? "-dspine" + instance.model->dspine()->artifact_hex() + "-ring" +
                           std::to_string(models::dspine::ring_capacity(
@@ -1676,6 +1778,9 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] std::pair<std::size_t, std::uint32_t>
     find_stored(const Request& prompt, bool drafting, bool whole) const {
         return store.best([&](const Store::Image& image) -> std::uint32_t {
+            // An explicit session save also puts the live endpoint in the store. Only
+            // prefill checkpoints can serve a new request on the fixed grid.
+            if (stable_chunk && image.path == PrefixReusePath::PrivateEndpoint) { return 0; }
             if (drafting && !image.header.drafter_follows) { return 0; }
             if (image.header.loop_cd_off != prompt.loop_cd_off) { return 0; }
             return prefix_reuse(image.tokens, image.media, prompt, whole);
@@ -1725,14 +1830,15 @@ struct Qwen4ExpCore::Impl {
     bool restore_stored(std::uint32_t s, const std::vector<TokenId>& tokens,
                         const std::vector<MediaMark>& media) {
         auto& executor   = *instance.executor;
+        std::uint64_t copied = 0;
         const auto bytes = store.load(
             tokens, media, lineages[s],
             [&](const models::qwen4_exp::SequenceImage& header, std::span<std::byte* const> pages,
-                std::size_t page_bytes) { executor.load_image(s, header, pages, page_bytes); });
+                std::size_t page_bytes) { copied = executor.load_image(s, header, pages, page_bytes); });
         if (!bytes) { return false; }
         std::lock_guard lock(stats_mutex);
         stats.state_h2d_count += 1;
-        stats.state_h2d_bytes += *bytes;
+        stats.state_h2d_bytes += copied;
         stats.host_kv_occupied_bytes = store.host_used();
         return true;
     }
@@ -1753,6 +1859,7 @@ struct Qwen4ExpCore::Impl {
     // Sequence `s` holds nothing.
     void clear_session(std::uint32_t s) {
         instance.executor->reset(s);
+        if (store.enabled()) { lineages[s] = {}; }
         forget(slots[s]);
     }
 
@@ -1836,7 +1943,7 @@ struct Qwen4ExpCore::Impl {
             // The sequence's states ran with LoopCD-Hidden on or off, as the prompt runs.
             const bool same_cd = executor.loop_cd_off(s) == r.loop_cd_off;
             const std::uint32_t live =
-                (drafting && !executor.can_draft(s)) || !same_cd
+                stable_chunk || (drafting && !executor.can_draft(s)) || !same_cd
                     ? 0
                     : prefix_reuse(slot.fed, slot.media, r, whole);
             const std::uint32_t anchored =
@@ -1848,6 +1955,7 @@ struct Qwen4ExpCore::Impl {
                 const std::vector<TokenId> tokens  = store.images()[image].tokens;
                 const std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path         = store.images()[image].path;
+                const auto guard = store.protect(image);
                 retire(s);
                 if (restore_stored(s, tokens, media)) {
                     forget(slot);
@@ -1862,6 +1970,7 @@ struct Qwen4ExpCore::Impl {
                     store_image(s, slot.fed, slot.media, nullptr, PrefixReusePath::PrivateEndpoint);
                 }
                 executor.restore(s, slot.snapshot);
+                if (store.enabled()) { store.trim(lineages[s], executor.position(s)); }
                 slot.fed     = slot.anchor;
                 slot.media   = slot.anchor_media;
                 reused       = anchored;
@@ -1874,6 +1983,7 @@ struct Qwen4ExpCore::Impl {
         if (reused == 0) {
             if (reuse_prefixes) { retire(s); }
             executor.reset(s);
+            if (store.enabled()) { lineages[s] = {}; }
             // The snapshot's prefix is about to be overwritten.
             forget(slot);
         }
@@ -1882,12 +1992,15 @@ struct Qwen4ExpCore::Impl {
         slot.request     = request;
         slot.hold_tokens = 0;
         slot.last_used   = ++use_clock;
-        slot.disposable  = r.disposable;
+        slot.disposable  = stable_chunk || r.disposable;
         r.reused = r.prefilled = reused;
+        r.seen_publication = store.publication();
         place_departure(r, reused);
         skip_drafter(r);
+        share_prompt(r);
         if (drafts_for(r)) {
-            r.speculative.backend      = SpeculativeBackend::Mtp;
+            r.speculative.backend =
+                instance.model->dmtp() ? SpeculativeBackend::DMtp : SpeculativeBackend::Mtp;
             r.speculative.enabled      = true;
             r.speculative.draft_window = verify_drafts;
             r.speculative.accepted_per_position.assign(verify_drafts, 0);
@@ -1948,6 +2061,18 @@ struct Qwen4ExpCore::Impl {
                 prefilling = slot.request;
             }
         }
+        // A fairness turn can fall before the producer reaches a distant checkpoint.
+        // Spend it advancing that producer instead of computing the same prefix twice.
+        if (prefilling && prefilling->prefilled == prefilling->reused && prefilling->media.empty()) {
+            for (const Slot& slot : slots) {
+                const auto& peer = slot.request;
+                if (peer && !peer->decoding && peer->media.empty() && peer->prefilled > peer->reused &&
+                    waiting_for(*prefilling, *peer)) {
+                    prefilling = peer;
+                    break;
+                }
+            }
+        }
         // A prompt's chunk takes far longer than a decode round, so while others decode a prefill
         // step waits for decode_rounds_per_prefill rounds per chunk it computes: proportionally
         // fewer, at least one, for a shorter step, so a short prompt gets in after one round, and
@@ -1969,7 +2094,7 @@ struct Qwen4ExpCore::Impl {
             const std::uint32_t lead_tokens = prompt_step(*prefilling, true).tokens;
             std::uint32_t tokens            = 0;
             try {
-                if (executor.packs_prompts() && plain_prompt(*prefilling)) {
+                if (!stable_chunk && executor.packs_prompts() && plain_prompt(*prefilling)) {
                     tokens = packed_prefill_step(prefilling);
                 } else {
                     prefill_step(prefilling);
@@ -1999,6 +2124,73 @@ struct Qwen4ExpCore::Impl {
         std::uint32_t cut    = 0;
     };
 
+    // Prompt tokens still to compute (prefills_before's `left`).
+    [[nodiscard]] static std::uint32_t remaining_prompt_tokens(const Request& r) {
+        const std::size_t n = r.prompt_tokens.size();
+        return static_cast<std::uint32_t>(n - std::min<std::size_t>(r.prefilled, n));
+    }
+
+    // At least two admitted requests are prefilling and one of them has at most the cap
+    // itself (peer_prefill_span_chunks chunks) of prompt left: its first token would
+    // otherwise wait out a whole span packed behind the other's chunks, and at that
+    // remaining the capped span is the span it finishes in. The threshold is the cap,
+    // not a full span: a peer with more than the cap left would only crawl at the
+    // capped rate to a worse first token, and a lone long prompt never qualifies at
+    // any remaining (its tail has nobody waiting). A branched read past its prompt
+    // (remaining 0, not decoding) is no short peer either: its branch steps are not
+    // sized here. On request, the first such request's id (the one the cap is logged
+    // for). False at once when the flag is off, so every sizing then is exactly as
+    // without it.
+    [[nodiscard]] bool short_peer_prefilling(std::uint64_t* short_id = nullptr) const {
+        if (peer_prefill_span_chunks == 0) { return false; }
+        const std::uint32_t threshold =
+            peer_prefill_span_chunks * instance.executor->options().prefill_chunk;
+        std::uint32_t prefilling = 0;
+        std::uint64_t short_one  = 0;
+        for (const Slot& slot : slots) {
+            const auto& request = slot.request;
+            if (!request || request->decoding) { continue; }
+            if (request->branches &&
+                request->prefilled == request->prompt_tokens.size()) {
+                continue; // a branched read past its prompt, not a prefilling peer
+            }
+            ++prefilling;
+            if (short_one == 0 && remaining_prompt_tokens(*request) <= threshold) {
+                short_one = request->id;
+            }
+        }
+        if (prefilling < 2 || short_one == 0) { return false; }
+        if (short_id) { *short_id = short_one; }
+        return true;
+    }
+
+    // The token budget of one prompt step or packed span: a full span, two chunks at most
+    // while others decode, and peer_prefill_span_chunks chunks while a short peer
+    // prefills. The first sizing a short request's cap actually shrinks is logged once,
+    // by its id, so the cap's engagements are greppable beside the startup diagnostic.
+    [[nodiscard]] std::uint32_t span_budget_tokens(bool decoding) const {
+        const auto& executor = *instance.executor;
+        std::uint32_t step   = executor.prompt_step();
+        if (decoding) {
+            step = std::min(step, kPeerSpanChunks * executor.options().prefill_chunk);
+        }
+        std::uint64_t short_id = 0;
+        if (short_peer_prefilling(&short_id)) {
+            const std::uint32_t cap = peer_prefill_span_chunks * executor.options().prefill_chunk;
+            if (step > cap) {
+                if (short_id != peer_cap_last_logged) {
+                    peer_cap_last_logged = short_id;
+                    publish_diagnostic(diagnostics, DiagnosticLevel::Info,
+                                       "peer-prefill span cap engaged: request %llu, budget %u "
+                                       "tokens (was %u)",
+                                       static_cast<unsigned long long>(short_id), cap, step);
+                }
+                step = cap;
+            }
+        }
+        return step;
+    }
+
     // The request's next prefill step: a span where the executor has them, else a chunk. A span
     // is one step, which with the experts off the GPU lasts seconds, and the requests that are
     // decoding wait for all of it: while any decodes, a step is two chunks at most. With `cuts`
@@ -2006,11 +2198,17 @@ struct Qwen4ExpCore::Impl {
     [[nodiscard]] PromptStep prompt_step(const Request& r, bool cuts) const {
         const auto& executor             = *instance.executor;
         const auto prompt_n              = static_cast<std::uint32_t>(r.prompt_tokens.size());
+        // Branched reads keep the full span here (v1 scope cut): they are neither the
+        // short peer the cap protects nor sized by span_budget_tokens below.
         if (r.branches && r.prefilled == prompt_n) {
             const std::size_t left =
                 (*r.branches)[r.branch_results.size()].tokens.size() - r.branch_fed;
             return {static_cast<std::uint32_t>(
                 std::min<std::size_t>(left, executor.prompt_step()))};
+        }
+        // Keep the arithmetic width independent of peers, cache hits and marker placement.
+        if (stable_chunk && plain_prompt(r)) {
+            return {std::min(stable_chunk, prompt_n - r.prefilled)};
         }
         // A step ends where the context cache keeps the state: with host or disk experts every
         // step's wide pass copies the experts, so a prompt the cache does not keep runs whole.
@@ -2038,7 +2236,7 @@ struct Qwen4ExpCore::Impl {
             std::any_of(slots.begin(), slots.end(), [&](const Slot& other) {
                 return other.request && other.request.get() != &r && other.request->decoding;
             });
-        if (peers_decoding) { step = std::min(step, kPeerSpanChunks * chunk_tokens); }
+        step = span_budget_tokens(peers_decoding);
         if (frontier != 0 && frontier < until) {
             // A span goes on past the frontier with the chunks the steps from there would run
             // (to `after`, or whole chunks), so that the experts cross the bus once for both
@@ -2289,7 +2487,7 @@ struct Qwen4ExpCore::Impl {
         // overlay window does; they borrow no text weights.
         result.timings.overlay_windows           = r.streamed_items;
         result.timings.overlay_exclusive_windows = r.streamed_items;
-        result.timings.overlay_window_seconds    = r.streamed_items > 0 ? r.vision_seconds : 0.0;
+        result.timings.overlay_window_seconds    = r.streamed_seconds;
         result.timings.overlay_staged_bytes      = r.streamed_bytes;
         result.timings.prefill_seconds = seconds(r.prefill_start, r.prefill_end) - r.vision_seconds;
         result.timings.decode_seconds          = seconds(r.prefill_end, r.last_token);
@@ -2299,7 +2497,8 @@ struct Qwen4ExpCore::Impl {
             result.timings.generation_wall_seconds = seconds(r.first_token, r.last_token);
         }
         result.timings.total_seconds = r.prepare_seconds + seconds(r.submitted, now);
-        Slot& held   = slots.at(r.slot);
+        Slot& held = slots.at(r.slot);
+        if (reuse_prefixes && !r.reusable) { forget(held); }
         held.request = nullptr;
         // The session the sequence keeps, which /slots lists under this slot.
         if (!held.fed.empty()) {
@@ -2326,9 +2525,9 @@ struct Qwen4ExpCore::Impl {
         }
     }
 
-    // Readies the request's next prompt step: a cancelled request finishes; a prompt admitted with
-    // nothing to resume may find a prefix another request stored while it waited (the shared state
-    // of reads that arrived together) and starts there; a branched read past its prompt runs its
+    // Before the first prompt step a peer may have stored a longer match, even if admission
+    // already found the system prefix. Once a step has run, keep that computation history.
+    // A cancelled request finishes. A branched read past its prompt runs its
     // branch step, and one whose last prompt step opens its branches runs both; a media prompt
     // runs its tower. The step (prompt_step with `cuts`), or nothing when the step has run or
     // ended the request.
@@ -2341,9 +2540,12 @@ struct Qwen4ExpCore::Impl {
             finish_now(request, FinishReason::Cancelled);
             return std::nullopt;
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == 0) {
+        if (reuse_prefixes && r.reusable && r.prefilled == r.reused &&
+            r.seen_publication != store.publication()) {
+            r.seen_publication = store.publication();
             const auto [image, from_store] = find_stored(r, drafts_for(r), r.branches != nullptr);
-            if (from_store > 0) {
+            if (from_store > r.reused) {
+                const auto additional = from_store - r.reused;
                 const std::vector<TokenId> tokens  = store.images()[image].tokens;
                 const std::vector<MediaMark> media = store.images()[image].media;
                 const PrefixReusePath path         = store.images()[image].path;
@@ -2356,7 +2558,7 @@ struct Qwen4ExpCore::Impl {
                     place_departure(r, from_store);
                     skip_drafter(r);
                     std::lock_guard lock(stats_mutex);
-                    stats.reused_prompt_tokens += from_store;
+                    stats.reused_prompt_tokens += additional;
                 }
             }
         }
@@ -2387,11 +2589,15 @@ struct Qwen4ExpCore::Impl {
                                  .control = &control.items[i]});
             }
             const auto vision_start = Clock::now();
-            const auto round = executor.set_media(r.slot, items, data.positions, data.rope_delta);
-            if (round.encoded > 0) { r.vision_seconds += seconds(vision_start, Clock::now()); }
+            const auto round =
+                executor.set_media(r.slot, items, data.positions, data.rope_delta, vision_cache);
+            const double elapsed = seconds(vision_start, Clock::now());
+            if (round.encoded || round.cached) { r.vision_seconds += elapsed; }
             if (round.streamed_bytes > 0) {
                 r.streamed_items += static_cast<std::uint32_t>(round.encoded);
                 r.streamed_bytes += round.streamed_bytes;
+                // With reuse enabled, a round may also hash, capture or restore embeddings.
+                r.streamed_seconds += vision_cache ? round.streamed_seconds : elapsed;
             }
             r.media_ready = std::min(round.ready, selection.ready);
         }
@@ -2444,9 +2650,13 @@ struct Qwen4ExpCore::Impl {
                             ? PrefixReusePath::PrivateLongAnchor
                             : PrefixReusePath::SharedStablePrefix);
         }
-        if (reuse_prefixes && r.reusable && r.prefilled == r.anchor_at) {
+        // The last full chunk before the logits token also serves a repeat in the same slot.
+        const bool anchor = stable_chunk
+                                ? r.prefilled < prompt_n && prompt_n - r.prefilled <= stable_chunk
+                                : r.prefilled == r.anchor_at;
+        if (reuse_prefixes && r.reusable && anchor) {
             executor.snapshot(r.slot, slot.snapshot);
-            slot.anchor_path = anchor_path(r);
+            slot.anchor_path = stable_chunk ? PrefixReusePath::PrivateLongAnchor : anchor_path(r);
             slot.anchor       = slot.fed;
             slot.anchor_media = slot.media;
         }
@@ -2498,8 +2708,11 @@ struct Qwen4ExpCore::Impl {
             slot.anchor_media.clear();
             cut = {.tokens = step.cut - r.prefilled, .state = &slot.snapshot};
         }
-        const std::uint32_t state_at =
-            prefill_state_at(r, step.cut != 0 ? step.cut : r.prefilled);
+        // Each full chunk may become a checkpoint after this pass has started. Keep its
+        // drafter window complete even if no peer has requested that boundary yet.
+        const std::uint32_t state_at = stable_chunk && plain_prompt(r)
+            ? r.prefilled + n
+            : prefill_state_at(r, step.cut != 0 ? step.cut : r.prefilled);
         // Only the prompt's last step leaves logits (end_prefill samples them).
         {
             const SpanSharesScope shares(span_shares, {{&r, r.prefilled, n}});
@@ -2534,9 +2747,24 @@ struct Qwen4ExpCore::Impl {
         const bool decoding       = std::any_of(slots.begin(), slots.end(), [](const Slot& slot) {
             return slot.request && slot.request->decoding;
         });
-        const std::uint32_t budget =
-            decoding ? std::min(executor.prompt_step(), kPeerSpanChunks * chunk)
-                     : executor.prompt_step();
+        std::uint32_t budget = span_budget_tokens(decoding);
+        if (peer_prefill_span_chunks != 0 && lead_n == remaining_prompt_tokens(*lead)) {
+            // The lead finishes its prompt in this step: however long it is, nothing
+            // behind it in this span is worth more than one chunk past its end, so a
+            // short lead's first token does not wait out the rest of a full span
+            // (a long lead's budget is unchanged: lead_n + chunk is a full span).
+            budget = std::min(budget, lead_n + chunk);
+        }
+        // The lead was sized by prompt_step through the same budget, so budget >=
+        // lead_n already; keep the floor so the whole-chunk fill below can never wrap
+        // budget - total, and log if it ever fires instead of masking a disagreement.
+        const std::uint32_t lead_floor = std::min(lead_n, executor.prompt_step());
+        if (budget < lead_floor) {
+            publish_diagnostic(diagnostics, DiagnosticLevel::Warning,
+                               "peer-prefill span budget guard fired: budget %u below lead %u",
+                               budget, lead_floor);
+            budget = lead_floor;
+        }
         struct Packed {
             std::shared_ptr<Request> request;
             std::uint32_t tokens = 0;
@@ -2553,15 +2781,8 @@ struct Qwen4ExpCore::Impl {
         std::sort(candidates.begin(), candidates.end(),
                   [](const auto& a, const auto& b) { return prefills_before(*a, *b); });
         const auto shares_store = [&](const Request& r) {
-            if (!reuse_prefixes || !r.reusable || r.prefilled != 0 || r.shared_at.empty()) {
-                return false;
-            }
-            const std::uint32_t frontier = r.shared_at.front();
             return std::any_of(packed.begin(), packed.end(), [&](const Packed& p) {
-                const Request& q = *p.request;
-                return q.prefilled < frontier && q.prompt_tokens.size() >= frontier &&
-                       std::equal(r.prompt_tokens.begin(), r.prompt_tokens.begin() + frontier,
-                                  q.prompt_tokens.begin());
+                return waiting_for(r, *p.request);
             });
         };
         for (const auto& request : candidates) {
@@ -3176,7 +3397,9 @@ struct Qwen4ExpCore::Impl {
         if (b > kMaximumSpeculativeRows) { return 0; }
         // The same cap applies to copies mixed with MTP. With no room beyond the
         // anchors, decode_step takes an ordinary step and keeps the MTP state current.
-        if (device_mtp) { return models::qwen4_exp::device_mtp_drafts(b, widest); }
+        if (limit_verification_columns) {
+            return models::qwen4_exp::device_mtp_drafts(b, widest);
+        }
         if (b == 0) { return widest; }
         if (round_tokens != 0) {
             const auto width = round_tokens / static_cast<std::uint32_t>(b);
@@ -3272,7 +3495,14 @@ struct Qwen4ExpCore::Impl {
                 next_mask(request);
             } catch (...) { fail(request, std::current_exception()); }
         }
-        if (!batch.empty()) { plain_step(batch); }
+        // Keep one scheduler round. Each group consumes its logits before the next
+        // pass overwrites them, including deferred samples of constrained rows.
+        std::span<const std::shared_ptr<Request>> remaining(batch);
+        while (!remaining.empty()) {
+            const auto group = remaining.first(std::min<std::size_t>(plain_width, remaining.size()));
+            plain_step(group);
+            remaining = remaining.subspan(group.size());
+        }
         if (!speculative.empty()) { speculative_round(speculative); }
         const double step_seconds = seconds(start, Clock::now());
         {
@@ -3344,7 +3574,7 @@ struct Qwen4ExpCore::Impl {
     // One batched decode step of the requests that feed one token, whose experts read their weights
     // once. A grammar row whose mask is still being computed keeps its logits for later; the step
     // itself does not wait for the mask.
-    void plain_step(const std::vector<std::shared_ptr<Request>>& batch) {
+    void plain_step(std::span<const std::shared_ptr<Request>> batch) {
         auto& executor = *instance.executor;
         std::vector<std::uint32_t> sequences;
         std::vector<TokenId> tokens;
@@ -3884,6 +4114,7 @@ struct Qwen4ExpCore::Impl {
         // Logits for position p predict token p + 1; the executor keeps at most 512 logit rows.
         const std::uint32_t chunk = std::min<std::uint32_t>(executor.options().prefill_chunk, 512);
         executor.reset(0);
+        if (store.enabled()) { lineages[0] = {}; }
         // Scoring reads the model as a completion runs it, LoopCD-Hidden on.
         executor.set_loop_cd(0, true);
         forget(slots[0]);
@@ -4122,7 +4353,7 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
         }
         std::sort(request->media.begin(), request->media.end(),
                   [](const MediaMark& a, const MediaMark& b) { return a.begin < b.begin; });
-        request->reusable    = identity.reusable;
+        request->reusable    = options.execution.allow_prefix_reuse && identity.reusable;
         request->loop_cd_off = data.loop_cd_off;
         request->anchor_at   = prompt_n;
         if (identity.rewrite_checkpoint &&
@@ -4191,6 +4422,19 @@ Qwen4ExpCore::make_request(GroupMember& member, std::optional<std::uint32_t>& bu
             request->checkpoint_at = at;
             request->shared_at.insert(
                 std::upper_bound(request->shared_at.begin(), request->shared_at.end(), at), at);
+        }
+        if (const auto chunk = impl_->stable_chunk) {
+            // Only independent text chunks can populate this cache. A media boundary or a
+            // combined prompt/branch pass can split a chunk or compute it at another width.
+            request->reusable = request->reusable && request->media.empty() &&
+                                !options.execution.branches;
+            request->anchor_at = prompt_n;
+            auto& cuts = request->shared_at;
+            if (!request->reusable) { cuts.clear(); }
+            for (auto& cut : cuts) { cut = cut / chunk * chunk; }
+            std::erase_if(cuts, [](auto cut) { return cut < Impl::kMinStoredTokens; });
+            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+            request->checkpoint_at = request->checkpoint_at / chunk * chunk;
         }
     }
     request->prompt_summary  = prompt_summary;
@@ -4304,9 +4548,12 @@ MemorySummary Qwen4ExpCore::memory_summary() const {
     const auto arena   = [](std::uint64_t bytes) {
         return ArenaMemorySummary{bytes, bytes, bytes};
     };
-    // A DSpine drafter's weights load beside the model's on its first device.
+    // Standalone drafters load beside the target on its first device.
     const auto* drafter                 = impl_->instance.model->dspine();
-    const std::uint64_t drafter_weights = drafter != nullptr ? drafter->device_bytes() : 0U;
+    const auto* dmtp                    = impl_->instance.model->dmtp();
+    const std::uint64_t drafter_weights = dmtp      ? dmtp->backing.stats().device_capacity_bytes
+                                          : drafter ? drafter->device_bytes()
+                                                    : 0U;
     std::vector<DeviceMemorySummary> devices;
     for (std::size_t r = 0; r < impl_->device.size(); ++r) {
         const auto& rank = memory.ranks.at(r);

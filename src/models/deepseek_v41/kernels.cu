@@ -1,3 +1,4 @@
+#include "ninfer/expert_limits.h"
 #include "models/deepseek_v41/kernels.h"
 
 #include "core/device_launch.h"
@@ -6,6 +7,7 @@
 #include "ops/common/route_rank.cuh"
 #include "ops/common/silu.h"
 #include "ops/linear/gguf/matrix_activation.cuh"
+#include "ops/linear/gguf/q8_1_value.cuh"
 
 #include <cublas_v2.h>
 #include <cuda/atomic>
@@ -553,23 +555,51 @@ __global__ void __launch_bounds__(32)
         return __shfl_sync(0xFFFFFFFFu, v, row * S + column);
     };
     float c  = entry ? m_comb * r * a.scale[2] + a.base[2 * S + lane] : 0.0f;
-    float mx = -INFINITY;
-    for (int q = 0; q < S; ++q) { mx = fmaxf(mx, at(c, j, q)); }
-    c         = expf(c - mx);
-    float sum = 0.0f;
-    for (int q = 0; q < S; ++q) { sum += at(c, j, q); }
-    c = c / sum + a.hc_eps;
-    const auto columns = [&] {
-        float column = 0.0f;
-        for (int q = 0; q < S; ++q) { column += at(c, q, k); }
-        c = c / (column + a.hc_eps);
-    };
-    columns();
-    for (int it = 1; it < a.iterations; ++it) {
-        float row = 0.0f;
-        for (int q = 0; q < S; ++q) { row += at(c, j, q); }
-        c = c / (row + a.hc_eps);
+    if (S == 4) {
+        const auto at4 = [&](float v, int row, int column) {
+            return __shfl_sync(0xFFFFFFFFu, v, row * 4 + column);
+        };
+        float mx = -INFINITY;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { mx = fmaxf(mx, at4(c, j, q)); }
+        c         = expf(c - mx);
+        float sum = 0.0f;
+#pragma unroll
+        for (int q = 0; q < 4; ++q) { sum += at4(c, j, q); }
+        c                = c / sum + a.hc_eps;
+        const auto cols4 = [&] {
+            float column = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) { column += at4(c, q, k); }
+            c = c / (column + a.hc_eps);
+        };
+        cols4();
+        for (int it = 1; it < a.iterations; ++it) {
+            float row = 0.0f;
+#pragma unroll
+            for (int q = 0; q < 4; ++q) { row += at4(c, j, q); }
+            c = c / (row + a.hc_eps);
+            cols4();
+        }
+    } else {
+        float mx = -INFINITY;
+        for (int q = 0; q < S; ++q) { mx = fmaxf(mx, at(c, j, q)); }
+        c         = expf(c - mx);
+        float sum = 0.0f;
+        for (int q = 0; q < S; ++q) { sum += at(c, j, q); }
+        c                  = c / sum + a.hc_eps;
+        const auto columns = [&] {
+            float column = 0.0f;
+            for (int q = 0; q < S; ++q) { column += at(c, q, k); }
+            c = c / (column + a.hc_eps);
+        };
         columns();
+        for (int it = 1; it < a.iterations; ++it) {
+            float row = 0.0f;
+            for (int q = 0; q < S; ++q) { row += at(c, j, q); }
+            c = c / (row + a.hc_eps);
+            columns();
+        }
     }
     if (entry) { a.comb[std::int64_t(t) * S * S + lane] = c; }
 }
@@ -1517,7 +1547,7 @@ __global__ void attention_output_kernel(const __nv_bfloat16* __restrict__ o, int
 // ---- Routing and experts ------------------------------------------------------------------------
 
 constexpr int kMaxExperts = 512;
-constexpr int kMaxTopK    = 8;
+constexpr int kMaxTopK    = kMaxExpertsPerToken;
 
 __global__ void route_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
                              int experts, int top_k, float scale, std::int32_t* __restrict__ ids,
@@ -1684,6 +1714,21 @@ __global__ void guard_columns_kernel(__nv_bfloat16* __restrict__ x, int rows, fl
     for (int r = threadIdx.x; r < rows; r += blockDim.x) {
         column[r] = __float2bfloat16(ldexpf(__bfloat162float(column[r]), -k));
     }
+}
+
+__global__ void __launch_bounds__(256)
+    clamped_swiglu_vector_kernel(const float* __restrict__ x, std::int64_t x_stride, int width,
+                                 float limit, const float* __restrict__ scale, int per_token,
+                                 std::int8_t* __restrict__ qs, half2* __restrict__ ds) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= width) { return; }
+    const int row  = blockIdx.y;
+    const float sc = scale != nullptr ? scale[row / per_token] : 1.0f;
+    const float* p = x + std::int64_t(row) * x_stride;
+    const float g  = bf16r(p[i] * sc);
+    const float u  = bf16r(p[width + i] * sc);
+    const float y  = bf16r(ops::portable_silu(fminf(g, limit)) * fminf(fmaxf(u, -limit), limit));
+    ops::gguf::quantize_q8_1_value<true>(y, i, row, qs, ds, width, false);
 }
 
 __device__ __forceinline__ void scale_value(float& v, float s) { v *= s; }
@@ -2153,7 +2198,7 @@ void route(const float* logits, const float* bias, int tokens, int experts, int 
            std::int32_t* ids, float* weights, cudaStream_t stream, const float* image_bias,
            const std::uint8_t* image, const ExpertRouteBias& held) {
     if (experts > kMaxExperts || top_k > kMaxTopK || top_k > experts) {
-        throw std::invalid_argument("deepseek_v41 route: at most 8 of 512 experts");
+        throw std::invalid_argument("deepseek_v41 route: at most 16 of 512 experts");
     }
     if (image != nullptr && image_bias == nullptr) {
         throw std::invalid_argument("deepseek_v41 route: image tokens need the image bias");
@@ -2184,6 +2229,20 @@ void clamped_swiglu_matrix(const float* x, int pairs, int width, float limit, co
     ops::gguf::quantize_moe_glu_activation(
         plan, routing, pairs,
         ClampedSwigluMiddle{x, width, limit, scale, std::max(per_token, 1)}, out, stream);
+}
+
+void clamped_swiglu_vector(const float* x, std::int64_t x_stride, int rows, int width, float limit,
+                           const float* scale, int per_token, void* out_q8, cudaStream_t stream) {
+    if (width % 32 != 0) {
+        throw std::invalid_argument("deepseek_v41 clamped_swiglu_vector: width % 32 != 0");
+    }
+    if (rows <= 0 || width <= 0) { return; }
+    auto* qs = static_cast<std::int8_t*>(out_q8);
+    auto* ds = reinterpret_cast<half2*>(static_cast<std::uint8_t*>(out_q8) +
+                                        ops::gguf::vector_activation_scales_offset(width, rows));
+    clamped_swiglu_vector_kernel<<<dim3(blocks_for(width, 256), rows), 256, 0, stream>>>(
+        x, x_stride, width, limit, scale, std::max(per_token, 1), qs, ds);
+    check_launch("clamped_swiglu_vector");
 }
 
 void add_fixed(unsigned long long* sums, const void* products, const std::int32_t* flag,

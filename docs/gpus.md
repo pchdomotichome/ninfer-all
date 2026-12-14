@@ -36,6 +36,12 @@ and verification status.
   their shared memory ([Pascal](build-linux.md#pascal-sm_60-sm_61),
   [Turing](build-linux.md#turing-sm_75),
   [Tesla V100](build-linux.md#tesla-v100-sm_70)).
+- **Ada's FP8 A8 route.** An `89` build (but not an `86` build running on the same card, whose image
+  has no e4m3 tensor-core instructions) can compile and route the plain-E4M3 tensor-core A8 prefill route
+  for `FP8_E4M3FN_ROW_BF16` weights, behind the `NINFER_SM89_FP8` option (off by default;
+  `-DNINFER_SM89_FP8=ON` compiles the units) and the runtime flag `--ada-fp8`, which an sm_89 rank
+  needs to keep a stored A8 permission. Token widths below each shape's measured
+  boundary still run the dequantizing A16 route, and the TMA A8 route stays `120a`-only.
 
 ## What fits by memory
 
@@ -100,7 +106,7 @@ means the card calibrates once at its first start.
 | ⬜ | RTX 5050 | 8 GB | GeForce | | |
 | ✅ | RTX PRO 6000 Blackwell Workstation Edition | 96 GB | Workstation | ✓ | Bonsai 2 and 2.5, Qwen3.8-27B, Flash-Next, DeepSeek-V4.1-Flash (experts in host memory, on disk; DSpark drafts), Inkling 2 Mini |
 | ⬜ | RTX PRO 6000 Blackwell Max-Q | 96 GB | Workstation | ✓ | |
-| ⬜ | RTX PRO 5000 Blackwell | 72 / 48 GB | Workstation | 48 GB | |
+| ✅ | RTX PRO 5000 Blackwell | 72 / 48 GB | Workstation | 48 GB | Qwen4-35B-A3B Q8_0 on the 48 GB card |
 | ✅ | RTX PRO 4500 Blackwell | 32 GB | Workstation | ✓ | Inkling 2 Mini |
 | ✅ | RTX PRO 4000 Blackwell | 24 GB | Workstation | ✓ | Qwen3.8-27B NVFP4 and a 27B with FP8 layers, on one card and with tensor parallelism over two |
 | ⬜ | RTX PRO 4000 Blackwell SFF | 24 GB | Workstation | | |
@@ -134,6 +140,9 @@ means the card calibrates once at its first start.
 | ⬜ | L40 | 48 GB | Data center | ✓ | |
 | ⬜ | L20 | 48 GB | Data center | | |
 | ⬜ | L4 | 24 GB | Data center | ✓ | |
+
+The [FP8 A8 measurements](performance/rtx-4090-fp8-a8-2026-11.md) use a modified
+48 GB RTX 4090. They do not establish throughput on a standard 24 GB card.
 
 ### Ampere (8.6, build `86`)
 

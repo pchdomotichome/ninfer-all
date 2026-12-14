@@ -70,6 +70,7 @@ struct SpeculativeOptions {
     // memory); 0 keeps every expert on the device. Unset: 64 with the STQ drafter and host or disk
     // experts, otherwise every expert.
     std::optional<std::uint32_t> draft_experts;
+    // --spec dmtp: the Qwen4-35B-A3B drafter (recipe dmtp_bf16).
     // --spec dspine: the DSpine drafter artifact (tools/convert, recipe dspine_q8 or dspine_bf16),
     // trained for the model's hidden width, vocabulary and layers. Empty otherwise.
     std::string draft_model;
@@ -299,6 +300,8 @@ struct ContextCacheOptions {
     // shares its KV blocks already): a later image of one conversation takes the host pages of the
     // prefix an earlier one saved and copies only the rest. Unset: on for those families.
     std::optional<bool> host_cache_sharing;
+    // Qwen4 family: reuse only whole, independently computed text prompt chunks.
+    bool stable_prefill = false;
     // Bounded private/shared logical catalogs and per-continuation long-anchor count. An engaged
     // host-cache budget raises the anchor count within the state inventory it funds.
     std::optional<std::uint32_t> max_private_continuations;
@@ -473,6 +476,9 @@ struct ModelSuspendOptions {
 // (Flash-Next, Gemma 4, Flint) and Qwen3.5/3.6 MoE experts the GPU's results bit for bit, for
 // Flash-Next native banks different numerical results (and concurrency one).
 struct HybridExpertOptions {
+    // Experimental routing override for all placements, including device-only models.
+    std::optional<std::uint32_t> experts_per_token;
+    bool token_alpha = false; // Qwen MoE: normalize by the trained choices' mass
     // Host or disk experts: the share 0..1 of a decode or verification call's missing experts the
     // GPU copies; the CPU computes the rest. Unset (default): where the CPU's products are the
     // GPU's bit for bit (GGUF and Qwen3.5/3.6 MoE experts), each call splits its misses by
@@ -483,7 +489,7 @@ struct HybridExpertOptions {
     // let the expert kernels read host experts across the bus (mapped; host experts only).
     bool mapped_misses = false;
     // GGUF host experts with staged misses: 1..9 leaves out of a decode or verification call each
-    // uncached expert that all its tokens rank past this many places of their top ten, without
+    // uncached expert that all its tokens rank past this many places in their selection, without
     // giving its router weight to the others (lossy); 0 (default) serves every miss.
     std::uint32_t tail_skip_rank = 0;
     // Host and disk experts: 0..1 added to the routing score of each expert the device holds (its
@@ -644,7 +650,7 @@ struct EngineOptions {
     bool gumbel_sampling = false;
     // Admit waiting requests to free lanes while other requests prefill, instead of holding
     // admission until the staged prefill finishes.
-    bool concurrent_prefill = false;
+    bool concurrent_prefill = true;
     // A broken internal invariant (std::logic_error) in the worker fails the active and
     // materializing requests and keeps serving the queue, as an out-of-memory failure does, instead
     // of failing the Engine. Eight consecutive recoveries without a completed unit still fail it.
@@ -693,6 +699,9 @@ struct EngineOptions {
     // decoding streams a token per chunk; 0 is prefill_chunk / 64. Qwen3.8-Flash-Next counts a
     // speculative round as the tokens its requests fed on average.
     std::uint32_t decode_rounds_per_prefill = 0;
+    // Qwen4Exp limits a prefill span to this many chunks when a concurrent
+    // prompt can finish within the limit. Range 1..8, or 0 to disable the cap.
+    std::uint32_t peer_prefill_span_chunks = 0;
     // While another request generates, a prefill step is cut so the prefill cost model, scaled by
     // the ratio of observed to predicted step times, predicts it to take at most this many
     // milliseconds: a multiple of 128 tokens, at least 512. Each token of the other streams then
@@ -785,10 +794,24 @@ struct EngineOptions {
     // row-form kernel under either chain. On a native-FP4 card it replaces the A4 permission.
     // Where both this and nvfp4_w4a16 are set, nvfp4_w4a16 wins.
     bool nvfp4_w4a8_int                    = false;
+    // Fold the producer-side RMSNorm into the FP8 A8 activation quantizer (the post-attention norm
+    // feeding the MLP gate_up, and the attention input norm feeding the QKV projection): the
+    // normalized row is quantized without being materialized. Opt in to the fused kernel for registered shapes.
+    bool fp8_fuse_rmsnorm                    = false;
+    // Same trade for the SiLU-gated RMSNorm feeding the 5120x6144 output projection (the gated
+    // delta net's output norm).
+    bool fp8_fuse_gated_norm                 = false;
+    // FP8 A8 (E4M3 activations on the FP8 tensor cores) on Ada (sm_89) cards: set, the linear
+    // layers an sm_89 rank holds run their A8 routes where their shape is registered; unset, every
+    // rank runs the A16 routes. A load with the flag set refuses to start when the build lacks the
+    // sm_89 A8 unit or a pipeline rank is neither Blackwell nor sm_89. Blackwell ranks keep their
+    // A8 routes whatever the flag says.
+    bool ada_fp8                            = false;
     // Largest merged-token count one media item may occupy; larger media is downscaled at
     // preprocessing. Also bounds the overlay window.
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video             = false;
+    bool vision_embedding_cache            = false;
     CudaGraphMode cuda_graph_mode          = CudaGraphMode::Auto;
     // Explicit total CUDA Graph driver-state allowance in bytes; zero keeps the
     // computed per-profile allowance.

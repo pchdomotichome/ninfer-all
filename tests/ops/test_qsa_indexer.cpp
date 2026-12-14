@@ -15,6 +15,7 @@
 #include <numeric>
 #include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 using namespace ninfer;
@@ -149,7 +150,7 @@ int check_selection(const std::string& label, const Sequence& seq, const std::ve
     return 0;
 }
 
-int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
+int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false, bool paged = false) {
     Sequence seq{2600, std::vector<float>(static_cast<std::size_t>(2600) * kProjection), std::vector<float>(kDim), std::vector<float>(kDim)};
     fill_uniform(seq.projection, seed, -2.0f, 2.0f);
     fill_uniform(seq.query_norm, seed + 1, -0.5f, 0.5f);
@@ -167,8 +168,14 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
     for (int b = 0; b < seq.length / 4; ++b) pooled[b] = pooled_oracle(seq, b, yarn);
 
     const int capacity = 700;
+    const int groups = (capacity + 15) / 16;
+    std::vector<int> pages(groups);
+    for (int i = 0; i < groups; ++i) { pages[i] = groups - i - 1; }
+    GuardedDeviceBuffer table(groups * sizeof(int));
+    table.copy_from_host(pages.data(), table.bytes());
+    const int* page_map = paged ? static_cast<const int*>(table.data()) : nullptr;
     GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_qn(kDim * (fp32_norm ? 4 : 2)),
-        d_kn(kDim * (fp32_norm ? 4 : 2)), d_pooled(static_cast<std::size_t>(capacity) * kDim * 4),
+        d_kn(kDim * (fp32_norm ? 4 : 2)), d_pooled(static_cast<std::size_t>(groups * 16) * kDim * 4),
         d_tail(3 * kDim * 4), d_selected(kProjection * 2 + static_cast<std::size_t>(kTop) * 64 * 4),
         d_counts(64 * 4);
     const auto bits = encode_bf16(seq.projection);
@@ -211,9 +218,12 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
         Tensor t_selected(static_cast<std::byte*>(d_selected.data()) + (count == 1 ? kProjection * 2 : 0), DType::I32, {kTop, count});
         Tensor t_counts(d_counts.data(), DType::I32, {count});
         const auto step = [&] {
-            ops::qsa_indexer_append(t_projection, t_first, weights, kEps, yarn.op(), t_pooled, t_tail, stream);
+            ops::qsa_indexer_append(t_projection, t_first, weights, kEps, yarn.op(),
+                                    t_pooled, t_tail, stream, page_map);
             if (count <= 64) {
-                ops::qsa_indexer_select(t_projection, t_first, weights, kEps, yarn.op(), t_pooled, workspace, t_selected, t_counts, stream);
+                ops::qsa_indexer_select(t_projection, t_first, weights, kEps, yarn.op(),
+                                        t_pooled, workspace, t_selected, t_counts, stream, 0,
+                                        page_map);
             }
         };
         if (count == 1) {
@@ -244,7 +254,13 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
     if (decode != nullptr) CUDA_CHECK(cudaGraphExecDestroy(decode));
     CUDA_CHECK(cudaStreamDestroy(stream));
     const int complete = begin / 4;
-    const auto got = from_device<float>(d_pooled.data(), static_cast<std::size_t>(complete) * kDim);
+    const auto raw = from_device<float>(d_pooled.data(), static_cast<std::size_t>(groups * 16) * kDim);
+    std::vector<float> got;
+    for (int b = 0; b < complete; ++b) {
+        const int row = paged ? pages[b / 16] * 16 + b % 16 : b;
+        got.insert(got.end(), raw.begin() + row * kDim, raw.begin() + (row + 1) * kDim);
+    }
+    failures += table.verify_guards("pooled page table");
     std::vector<double> expected;
     for (int b = 0; b < complete; ++b) expected.insert(expected.end(), pooled[b].begin(), pooled[b].end());
     failures += verify_pointwise(yarn.factor > 1.0 ? "qsa pooled keys yarn" : "qsa pooled keys",
@@ -256,7 +272,7 @@ int run(std::uint32_t seed, const Yarn& yarn = {}, bool fp32_norm = false) {
 }
 
 int selection_case(int tokens, int capacity, int first, bool ties = false, const Yarn& yarn = {},
-                   int workspace_tokens = 0, std::size_t key_bytes = 0) {
+                   int workspace_tokens = 0, std::size_t key_bytes = 0, bool paged = false) {
     Sequence seq{tokens, std::vector<float>(std::size_t(tokens) * kProjection),
                  std::vector<float>(kDim), std::vector<float>(kDim)};
     fill_uniform(seq.projection, 9100 + tokens, -2.0f, 2.0f);
@@ -270,6 +286,19 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     std::vector<std::vector<double>> pooled(capacity, std::vector<double>(kDim));
     for (int b = 0; b < capacity; ++b) {
         std::copy_n(keys.data() + std::size_t(b) * kDim, kDim, pooled[b].begin());
+    }
+    const int groups = (capacity + 15) / 16;
+    std::vector<int> pages(groups);
+    for (int i = 0; i < groups; ++i) { pages[i] = (i + 1) % groups; }
+    GuardedDeviceBuffer table(groups * sizeof(int));
+    table.copy_from_host(pages.data(), table.bytes());
+    if (paged) {
+        auto logical = keys;
+        keys.resize(std::size_t(groups) * 16 * kDim);
+        for (int i = 0; i < capacity; ++i) {
+            std::copy_n(logical.data() + i * kDim, kDim,
+                        keys.data() + (pages[i / 16] * 16 + i % 16) * kDim);
+        }
     }
     GuardedDeviceBuffer d_projection(seq.projection.size() * 2), d_qn(kDim * 2),
         d_pooled(keys.size() * 4), d_first(4), d_selected(std::size_t(tokens) * kTop * 4),
@@ -293,7 +322,8 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
     {
         const auto step = [&] {
             ops::qsa_indexer_select(projection, positions, weights, kEps, yarn.op(), pool, workspace,
-                                   selected, counts, stream, key_bytes);
+                                   selected, counts, stream, key_bytes,
+                                   paged ? static_cast<const int*>(table.data()) : nullptr);
         };
         cudaGraphExec_t graph = nullptr;
         for (int replay = 0; replay < 2; ++replay) {
@@ -355,6 +385,65 @@ int selection_case(int tokens, int capacity, int first, bool ties = false, const
         failures += buffer->verify_guards("qsa selection routes");
     }
     return failures;
+}
+
+int spanned_selection_case() {
+    // Qwen4-35B-A3B: four 128-wide query heads, one key and four positions per block.
+    constexpr int tokens = 257, first = 4097, capacity = (first + tokens) / 4 + 1;
+    constexpr std::size_t key_bytes = std::size_t(256) * capacity * sizeof(std::int32_t);
+    std::vector<float> queries(std::size_t(tokens) * kProjection);
+    std::vector<float> keys(std::size_t(capacity) * kDim);
+    fill_uniform(queries, 9120, -2.0f, 2.0f);
+    fill_uniform(keys, 9121, -2.0f, 2.0f);
+    // A near tie at the last query's cutoff makes it sensitive to falling back to scalar
+    // scoring. It uses only unrotated dimensions. Tiled scoring can lose the small term
+    // before the 1 and -1 cancel; the scalar warp reduction cancels them first.
+    float* last = queries.data() + std::size_t(tokens - 1) * kProjection;
+    std::fill_n(last, kProjection, 0.0f);
+    last[64] = last[68] = last[80] = last[100] = 1.0f;
+    for (int b = 0; b < capacity; ++b) {
+        float* key = keys.data() + std::size_t(b) * kDim;
+        key[64] = key[68] = key[80] = 0.0f;
+        key[100] = 0x1p-12f;
+    }
+    keys[kTop * kDim + 64] = 1.0f;
+    keys[kTop * kDim + 68] = 0x1p-30f;
+    keys[kTop * kDim + 80] = -1.0f;
+
+    const auto bits = encode_bf16(queries);
+    GuardedDeviceBuffer d_projection(bits.size() * 2), d_norm(kDim * 2),
+        d_pooled(keys.size() * 4), d_first(4), d_selected(std::size_t(tokens) * kTop * 4),
+        d_counts(tokens * 4);
+    d_projection.copy_from_host(bits.data(), d_projection.bytes());
+    CUDA_CHECK(cudaMemset(d_norm.data(), 0, d_norm.bytes()));
+    d_pooled.copy_from_host(keys.data(), d_pooled.bytes());
+    d_first.copy_from_host(&first, sizeof(first));
+    Tensor projection(d_projection.data(), DType::BF16, {kProjection, tokens});
+    Tensor norm(d_norm.data(), DType::BF16, {kDim});
+    Tensor position(d_first.data(), DType::I32, {1});
+    Tensor pooled(d_pooled.data(), DType::FP32, {kDim, capacity});
+    Tensor selected(d_selected.data(), DType::I32, {kTop, tokens});
+    Tensor counts(d_counts.data(), DType::I32, {tokens});
+    const ops::QsaIndexerWeights weights{&norm, nullptr};
+    const auto select = [&](std::size_t budget) {
+        WorkspaceArena workspace(ops::qsa_indexer_select_workspace_bytes(tokens, capacity, budget));
+        CUDA_CHECK(cudaMemset(d_selected.data(), 0xff, d_selected.bytes()));
+        CUDA_CHECK(cudaMemset(d_counts.data(), 0xff, d_counts.bytes()));
+        ops::qsa_indexer_select(projection, position, weights, kEps, {}, pooled, workspace,
+                               selected, counts, nullptr, budget);
+        std::vector<int> ids = from_device<int>(d_selected.data(), std::size_t(tokens) * kTop);
+        std::vector<int> sizes = from_device<int>(d_counts.data(), tokens);
+        return std::pair{std::move(ids), std::move(sizes)};
+    };
+    const auto whole = select(0);
+    const auto spanned = select(key_bytes);
+    if (whole != spanned || !std::all_of(spanned.second.begin(), spanned.second.end(),
+                                         [](int count) { return count == kTop; })) {
+        std::cerr << "qsa selection: spanned and unspanned results differ or lack a full top-k\n";
+        return 1;
+    }
+    return d_selected.verify_guards("qsa spanned block ids") +
+           d_counts.verify_guards("qsa spanned block counts");
 }
 
 // Rounds of a verification: qsa_indexer_pool over a round's columns leaves the tail, and
@@ -464,6 +553,11 @@ int main() {
     int failures = run(8100u);
     failures += run(8101u, {}, true);
     failures += verification_case();
+    failures += run(8102u, {}, false, true);
+    for (int n : {1, 8, 64, 128}) {
+        failures += selection_case(n, 700, 2050, false, {}, 0, 0, true);
+    }
+    failures += selection_case(3, 4200, 16387, false, {}, 0, 0, true);
     // Scalar below 64 tokens (80 on an A100), narrow and wide SIMT tiles or the A100's tensor tile
     // above, by the device's SM count: each card meets the routes it selects.
     for (int tokens : {1, 3, 4, 5, 8, 9, 15, 16, 17, 37, 63, 64, 79, 80, 127, 128, 129, 512}) {
@@ -498,10 +592,10 @@ int main() {
     failures += selection_case(129, 32768, 130970);
     failures += selection_case(512, 32768, 0);
     failures += selection_case(512, 32768, 1800);
-    // Within a key budget (the executor's, short of memory: the scores of 1,024 queries over 65,537
+    failures += spanned_selection_case();
+    // Within a key budget (the executor's: the scores of 1,024 queries over 65,537
     // blocks) a call selects at once if its scores fit, else span by span: 768 + 256 queries one
-    // block past the budget; 256 + 256 + 88 and 256 + 1 (a span of one query that selects split)
-    // over a 1,048,576-token context's blocks.
+    // block past the budget; 256 + 256 + 88 and 256 + 1 over a 1,048,576-token context's blocks.
     const std::size_t budget = std::size_t(1024) * 65537 * 4;
     failures += selection_case(1024, 16385, 61000, true, {}, 0, budget);
     failures += selection_case(1024, 65538, 0, false, {}, 0, budget);

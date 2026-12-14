@@ -103,6 +103,19 @@ int launch_configuration_tests() {
                           two_files.speculative.draft_tokens == 4,
                       "a later file must override an earlier one and keep its other options");
 
+    const auto dmtp_file = write("dmtp.ini", "spec = dmtp\ndraft-model = d.ninfer\n");
+    const auto dmtp = parse({"ninfer", "m.ninfer", "--prompt", "x", "--config", dmtp_file});
+    failures += check(dmtp.speculative.backend == ninfer::SpeculativeBackend::DMtp &&
+                          dmtp.speculative.draft_model == "d.ninfer" &&
+                          dmtp.speculative.draft_tokens == 7 &&
+                          dmtp.speculative.ngram_draft_tokens == 0,
+                      "DMTP configuration must include the first MTP token and six masks");
+    const auto plain = parse({"ninfer", "m.ninfer", "--prompt", "x", "--config", dmtp_file,
+                              "--spec", "none"});
+    failures += check(plain.speculative.backend == ninfer::SpeculativeBackend::None &&
+                          plain.speculative.draft_model.empty(),
+                      "turning off DMTP must drop the companion");
+
     // A DSpine file's drafter: another backend on the command line takes it away.
     const std::string spine = write("spine.ini", "spec = dspine\ndraft-model = drafter.ninfer\n"
                                                  "draft-tokens = 7\n");
@@ -341,6 +354,21 @@ int run_tests() {
         for (const auto* value : {"last_loop", "", "full"}) {
             failures += check(rejects([&] { (void)loop({"--loop-kv", value}); }),
                               "CLI accepted an invalid --loop-kv");
+        }
+    }
+    {
+        const auto plain = parse({"ninfer-cli", "model.ninfer", "--prompt", "x"});
+        const auto forced = parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                                   "--experts-per-token", "16", "--expert-token-alpha"});
+        failures += check(!plain.hybrid_experts.experts_per_token && !plain.hybrid_experts.token_alpha &&
+                              forced.hybrid_experts.experts_per_token == 16 &&
+                              forced.hybrid_experts.token_alpha,
+                          "CLI lost the experimental route count or normalization");
+        for (const auto* value : {"0", "-1", "17", "8.5", "8x", "4294967296"}) {
+            failures += check(rejects([&] {
+                (void)parse({"ninfer-cli", "model.ninfer", "--prompt", "x",
+                             "--experts-per-token", value});
+            }), "CLI accepted an invalid route count");
         }
     }
     for (const auto* share : {"0", "0.25", "1"}) {

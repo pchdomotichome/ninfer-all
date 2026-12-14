@@ -233,6 +233,9 @@ Its text and vision objects are the same bytes as with the STQ drafter; the file
 
 ## Running
 
+To change the number of routed experts per token, see
+[experimental MoE routing](cli.md#experimental-moe-routing).
+
 Three artifacts are published: the model, with the STQ drafter and the vision tower, as
 [WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3](https://huggingface.co/WaveCut/DeepSeek-V4.1-Flash-1017-GSQ-RCO-IQ1_M-NInfer-v3),
 ISTA-DASLab's Coder build with the same drafter and tower as
@@ -731,7 +734,8 @@ keeps instead of prefilling those tokens again:
   (or `--host-cache-mib`) sets the store.
 - **Shared prefixes.** A prompt chunk also ends where the frontend marks a prefix other requests
   share (the end of the leading system messages, of the tool declarations, a declared cache
-  boundary), and the state there goes to an image too. That end also ends a prompt span, so the
+  boundary), and the state there goes to an image too. A waiting prompt can take a longer
+  matching image before its first chunk. That boundary also ends a prompt span, so the
   first prompt with such a prefix copies or reads the experts once more than a prompt without it.
   Flash-Next keeps the state inside its span instead; here a span keeps one state, the one its
   prefill tail and drafter taps are planned for (`state_at`), and a second one is not

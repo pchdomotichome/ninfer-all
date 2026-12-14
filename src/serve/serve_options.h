@@ -71,6 +71,7 @@ struct ServeOptions {
     std::uint32_t pending_timeout_ms   = 600000;
     std::uint32_t prefill_chunk        = 0; // 0: the Engine's automatic chunk
     std::uint32_t decode_rounds_per_prefill = 0;
+    std::uint32_t peer_prefill_span_chunks  = 0;
     std::uint32_t prefill_stall_budget_ms   = 0;
     // `--prefill-stall-budget-ms round`; unset follows the request count (EngineOptions).
     std::optional<bool> prefill_stall_round_budget;
@@ -130,6 +131,7 @@ struct ServeOptions {
     VisionResidency vision_residency       = VisionResidency::Resident;
     std::uint32_t vision_max_merged_tokens = 16384;
     bool vision_adaptive_video                  = false;
+    bool vision_embedding_cache                 = false;
     CudaGraphMode cuda_graph_mode = CudaGraphMode::Auto;
     std::uint32_t gpu_clock_floor_mhz = 0;
     bool lm_head_q4         = false;
@@ -169,6 +171,9 @@ struct ServeOptions {
     [[nodiscard]] bool router() const noexcept { return models_dir || models_preset; }
     bool mlp_a8_decode      = false;
     bool prefill_a8         = true;
+    bool fp8_fuse_rmsnorm   = false;
+    bool fp8_fuse_gated_norm = false;
+    bool ada_fp8             = false;
     bool nvfp4_w4a8_int     = false;
     bool nvfp4_w4a16        = false;
     bool prefill_cublas     = false;
@@ -237,7 +242,7 @@ struct ServeOptions {
     // --banned-script (repeatable): the scripts whose letters the reply to a request that names
     // none (banned_scripts) never contains, normalized; needs structured_output. Empty bans none.
     std::vector<std::string> banned_scripts;
-    bool concurrent_prefill = false; // admit to free lanes while other requests prefill
+    bool concurrent_prefill = true; // admit to free lanes while other requests prefill
     // --recover-invariant-failures: a worker logic_error fails the active requests, not the Engine.
     bool recover_invariant_failures = false;
     // --unconstrained-response-format: without structured_output, generate a JSON or JSON Schema

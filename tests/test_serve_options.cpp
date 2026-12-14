@@ -194,6 +194,18 @@ int main() {
         } catch (const std::invalid_argument&) { rejected = true; }
         failures += check(rejected, "an invalid --prefill-stall-budget-ms was accepted");
     }
+    // The peer-prefill span cap: off by default, at most the eight chunks of a span.
+    failures += check(parse({"ninfer-serve", "model.ninfer"}).peer_prefill_span_chunks == 0 &&
+                          parse({"ninfer-serve", "model.ninfer", "--peer-prefill-span-chunks", "2"})
+                                  .peer_prefill_span_chunks == 2,
+                      "--peer-prefill-span-chunks is off by default and keeps its value");
+    for (const char* value : {"9", "-1", "x"}) {
+        bool rejected = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--peer-prefill-span-chunks", value});
+        } catch (const std::invalid_argument&) { rejected = true; }
+        failures += check(rejected, "an invalid --peer-prefill-span-chunks was accepted");
+    }
     // The drafter's kept experts: the Engine's default unless set, DSpark only.
     failures += check(!parse({"ninfer-serve", "model.ninfer"}).speculative.draft_experts,
                       "--draft-experts must default");
@@ -236,7 +248,12 @@ int main() {
                           "server did not preserve --spec dspark --draft-min-p");
     }
     {
-        // A DSpine drafter: the artifact --draft-model names beside --spec dspine, nowhere else.
+        const auto dmtp = parse({"ninfer-serve", "model.ninfer", "--draft-model", "d.ninfer",
+                                 "--spec", "dmtp"}).speculative;
+        failures += check(dmtp.backend == ninfer::SpeculativeBackend::DMtp &&
+                              dmtp.draft_tokens == 7 && dmtp.draft_model == "d.ninfer" &&
+                              dmtp.ngram_draft_tokens == 0,
+                          "DMTP must propose one MTP token and six masked tokens by default");
         const auto spine = parse({"ninfer-serve", "model.ninfer", "--spec", "dspine",
                                   "--draft-model", "drafter.ninfer", "--draft-tokens", "7",
                                   "--draft-min-p", "0.3"}).speculative;
@@ -245,6 +262,9 @@ int main() {
                               spine.draft_min_p == 0.3F && spine.ngram_draft_tokens == 0,
                           "server did not preserve --spec dspine");
         for (const auto& args : std::vector<std::vector<std::string>>{
+                 {"--spec", "dmtp"},
+                 {"--spec", "dmtp", "--draft-model", "d.ninfer", "--draft-tokens", "1"},
+                 {"--spec", "dmtp", "--draft-model", "d.ninfer", "--draft-tokens", "8"},
                  {"--spec", "dspine", "--draft-tokens", "7"},
                  {"--spec", "dspine", "--draft-model", "d.ninfer"},
                  {"--spec", "dspine", "--draft-model", "d.ninfer", "--draft-tokens", "16"},
@@ -430,6 +450,13 @@ int main() {
                           !parse({"ninfer-serve", "model.ninfer", "--spec", "mtp", "--draft-tokens", "3"})
                                .speculative.automatic,
                       "server did not leave the backend to the Engine only without --spec");
+    {
+        const auto forced = parse({"ninfer-serve", "model.ninfer", "--experts-per-token", "1",
+                                   "--expert-token-alpha", "--no-expert-token-alpha"});
+        failures += check(forced.hybrid_experts.experts_per_token == 1 &&
+                              !forced.hybrid_experts.token_alpha,
+                          "server lost the route count or ignored the normalization switch");
+    }
     for (const auto* share : {"0", "0.5", "1"}) {
         failures += check(parse({"ninfer-serve", "model.ninfer", "--expert-residency", "host",
                                  "--expert-dma-share", share}).hybrid_experts.dma_share == std::stof(share),
@@ -1088,6 +1115,12 @@ int main() {
                    "--no-host-cache-sharing"})
                     .context_cache.host_cache_sharing == false,
         "--host-cache-sharing did not reach serving options");
+    failures += check(
+        !host_cache_budget.context_cache.stable_prefill &&
+            parse({"ninfer-serve", "model.ninfer", "--stable-prefill"}).context_cache.stable_prefill &&
+            !parse({"ninfer-serve", "model.ninfer", "--stable-prefill", "--no-stable-prefill"})
+                 .context_cache.stable_prefill,
+        "--stable-prefill did not reach serving options");
     bool disabled_sharing_rejected = false;
     try {
         (void)parse({"ninfer-serve", "model.ninfer", "--no-prefix-reuse", "--host-cache-sharing"});
@@ -1787,6 +1820,7 @@ int main() {
                                         "--no-thinking",
                                         "--no-webui",
                                         "--pending-timeout-ms",
+                                        "--peer-prefill-span-chunks",
                                         "--port",
                                         "--post-thinking",
                                         "--post-thinking-sampler",
@@ -2020,6 +2054,15 @@ int main() {
                           "--vision-residency overlay did not select overlay residency");
         const auto adaptive =
             parse({"ninfer-serve", "model.ninfer", "--vision", "--vision-adaptive-video"});
+        const auto embeddings = parse(
+            {"ninfer-serve", "model.ninfer", "--vision", "--vision-embedding-cache"});
+        failures += check(embeddings.vision_embedding_cache && !overlay.vision_embedding_cache,
+                          "Vision embedding caching must be explicit");
+        bool cache_without_vision = false;
+        try {
+            (void)parse({"ninfer-serve", "model.ninfer", "--vision-embedding-cache"});
+        } catch (const std::exception&) { cache_without_vision = true; }
+        failures += check(cache_without_vision, "Vision embedding cache needs Vision");
         failures += check(adaptive.vision_adaptive_video && !overlay.vision_adaptive_video,
                           "adaptive video must be explicit opt-in");
         failures += check(overlay.vision_max_merged_tokens == 12288U,
@@ -2077,10 +2120,16 @@ int main() {
         } catch (const std::invalid_argument&) { cpu_without_vision_rejected = true; }
         failures += check(cpu_without_vision_rejected,
                           "--vision-residency cpu without --vision was accepted");
-        failures += check(parse({"ninfer-serve", "model.ninfer", "--concurrent-prefill"})
+        failures += check(ninfer::EngineOptions{}.concurrent_prefill &&
+                              make_engine_options(parse({"ninfer-serve", "model.ninfer"}))
                                   .concurrent_prefill &&
-                              !parse({"ninfer-serve", "model.ninfer"}).concurrent_prefill,
-                          "--concurrent-prefill was not an off-by-default switch");
+                              !make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                         "--no-concurrent-prefill"}))
+                                   .concurrent_prefill &&
+                              make_engine_options(parse({"ninfer-serve", "model.ninfer",
+                                                        "--concurrent-prefill"}))
+                                  .concurrent_prefill,
+                          "concurrent prefill must default to on and respect both switches");
         failures += check(parse({"ninfer-serve", "model.ninfer", "--recover-invariant-failures"})
                                   .recover_invariant_failures &&
                               !parse({"ninfer-serve", "model.ninfer"}).recover_invariant_failures,

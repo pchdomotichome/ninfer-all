@@ -375,6 +375,132 @@ void gemm(int m, int n, int depth, std::mt19937& rng) {
                               std::to_string(n) + " rows: worst " + num(worst));
 }
 
+void swiglu_vector_q8() {
+    std::mt19937 rng(4118);
+    for (const int width : {32, 288, kWidth}) {
+        constexpr int pairs = 2 * kTopK;
+        const int stride    = 2 * width + 4;
+        std::vector<float> input(stride * pairs);
+        std::uniform_real_distribution<float> draw(-12.0f, 12.0f);
+        for (float& v : input) { v = draw(rng); }
+        DeviceBuffer x = upload(input), scale = upload(std::vector<float>{1.0f, 4.0f});
+        const auto bytes = gguf::vector_activation_bytes(width, pairs);
+        DeviceBuffer mid(width * pairs * sizeof(bf16)), ref(bytes), fused(bytes);
+        for (bool scaled : {false, true}) {
+            const float* sc = scaled ? as<float>(scale) : nullptr;
+            k::clamped_swiglu(as<float>(x), stride, pairs, width, 7.0f, sc, kTopK, as<bf16>(mid),
+                              width, nullptr);
+            gguf::quantize_vector_activation(as<bf16>(mid), width, pairs, nullptr, ref.p, nullptr);
+            k::clamped_swiglu_vector(as<float>(x), stride, pairs, width, 7.0f, sc, kTopK, fused.p,
+                                     nullptr);
+            sync("clamped_swiglu_vector");
+            report(download<std::uint8_t>(ref, bytes) == download<std::uint8_t>(fused, bytes),
+                   "SwiGLU q8_1 width=" + std::to_string(width) +
+                       (scaled ? " scaled" : " unscaled"));
+        }
+    }
+}
+
+// Independent FP64 SwiGLU followed by the specified BF16 and planar Q8_1 boundaries.
+// The inputs are binary fractions away from SiLU rounding ties. One zero block tests d=0.
+void swiglu_vector_oracle(int tokens, int top) {
+    const int pairs = tokens * top;
+    const int stride = 2 * kWidth + 4;
+    std::vector<float> x(pairs * stride), scales(tokens);
+    for (int t = 0; t < tokens; ++t) { scales[t] = std::ldexp(1.0f, t % 3); }
+    const int values = pairs * kWidth;
+    std::vector<std::uint8_t> expected(values + values / 32 * 4);
+    for (int row = 0; row < pairs; ++row) {
+        float* input = x.data() + row * stride;
+        const float scale = scales[row / top];
+        for (int i = 0; i < kWidth; i += 32) {
+            float block[32];
+            float maximum = 0.0f;
+            const int offset = row * kWidth + i;
+            for (int lane = 0; lane < 32; ++lane) {
+                const int j = i + lane;
+                input[j] = float((row + j) % 17 - 8);
+                input[kWidth + j] = offset == 0 ? 0.0f :
+                    std::ldexp(float((3 * row + j) % 19 - 9), -(lane % 15));
+                const double g = std::min<double>(bf(input[j] * scale), 7.0);
+                const double u = std::clamp<double>(bf(input[kWidth + j] * scale), -7.0, 7.0);
+                block[lane] = bf(g / (1.0 + std::exp(-g)) * u);
+                maximum = std::max(maximum, std::abs(block[lane]));
+            }
+            const float d = maximum / 127.0f;
+            for (int lane = 0; lane < 32; ++lane) {
+                const int q = maximum == 0 ? 0 : int(std::round(block[lane] / d));
+                expected[offset + lane] = static_cast<std::uint8_t>(q);
+            }
+            // The unquantized sum uses the warp's halving tree in FP32.
+            for (int step = 16; step; step /= 2) {
+                for (int j = 0; j < step; ++j) { block[j] += block[j + step]; }
+            }
+            const __half ds[] = {__float2half(d), __float2half(block[0])};
+            std::memcpy(expected.data() + values + offset / 32 * 4, ds, sizeof(ds));
+        }
+    }
+    DeviceBuffer input = upload(x), scale = upload(scales), packed(expected.size());
+    k::clamped_swiglu_vector(as<float>(input), stride, pairs, kWidth, 7.0f, as<float>(scale),
+                             top, packed.p, nullptr);
+    sync("SwiGLU Q8_1 oracle");
+    report(download<std::uint8_t>(packed, expected.size()) == expected,
+           "SwiGLU Q8_1 oracle T=" + std::to_string(tokens) + " K=" + std::to_string(top));
+}
+
+void local_vector_routes() {
+    constexpr int begin = 7;
+    for (int experts : {1, 127, kExperts, 512}) {
+        for (int pairs : {1, 6, 48, 64}) {
+            std::vector<std::int32_t> ids(pairs);
+            for (int i = 0; i < pairs; ++i) {
+                ids[i] = i % 5 == 0   ? begin - 1
+                         : i % 5 == 1 ? begin + experts
+                         : i % 5 == 2 ? begin + experts - 1
+                                      : begin + (i * 17) % experts;
+            }
+            auto input = upload(ids);
+            DeviceBuffer local(pairs * sizeof(std::int32_t));
+            std::vector<std::int32_t> expected(pairs, -1);
+            for (int i = 0; i < pairs; ++i) {
+                if (ids[i] >= begin && ids[i] < begin + experts) { expected[i] = ids[i] - begin; }
+            }
+            DeviceBuffer space(gguf::moe_routing_bytes(experts, pairs));
+            const auto r =
+                gguf::moe_local_sort_vector(as<std::int32_t>(input), pairs, begin, begin + experts,
+                                            as<std::int32_t>(local), space.p, nullptr);
+            sync("moe_local_sort_vector");
+            const auto read = [](const std::int32_t* src, int count) {
+                std::vector<std::int32_t> out(count);
+                if (count) {
+                    check(cudaMemcpy(out.data(), src, count * sizeof(*src), cudaMemcpyDeviceToHost),
+                          "read routing");
+                }
+                return out;
+            };
+            std::vector<std::int32_t> active, sorted, bounds{0};
+            for (int e = 0; e < experts; ++e) {
+                for (int i = 0; i < pairs; ++i) {
+                    if (ids[i] == begin + e) { sorted.push_back(i); }
+                }
+                if (int(sorted.size()) != bounds.back()) { active.push_back(e); }
+                bounds.push_back(int(sorted.size()));
+            }
+            // Atomic scatter does not define the order within one expert.
+            auto got = read(r.sorted, bounds.back());
+            for (int e : active) {
+                std::sort(got.begin() + bounds[e], got.begin() + bounds[e + 1]);
+            }
+            report(download<std::int32_t>(local, pairs) == expected &&
+                       read(r.bounds, experts + 1) == bounds &&
+                       read(r.active_count, 1)[0] == int(active.size()) &&
+                       read(r.active, int(active.size())) == active && got == sorted,
+                   "local vector routes experts=" + std::to_string(experts) +
+                       " pairs=" + std::to_string(pairs));
+        }
+    }
+}
+
 void hyper_connections(int tokens, int iterations, std::mt19937& rng) {
     constexpr int S = kStreams, H = kHidden, M = (2 + S) * S;
     std::normal_distribution<float> normal(0.0f, 1.0f);
@@ -1763,7 +1889,7 @@ void attention_output(bool token_major, std::mt19937& rng) {
 // The router of `tokens` rows; with `ties`, no bias and row t's logits equal in the experts e with
 // e % 7 == t % 7 and below them elsewhere: that group's lowest ids, across warps.
 // With `images`, every third row is an image's, which selects by the image routing bias.
-void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
+void route(int tokens, bool ties, std::mt19937& rng, bool images = false, int top = kTopK) {
     std::normal_distribution<float> normal(0.0f, 2.0f);
     std::uniform_real_distribution<float> uniform(-0.1f, 0.1f);
     std::vector<float> logits(std::size_t(tokens) * kExperts), bias(kExperts), image_bias(kExperts);
@@ -1781,14 +1907,14 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
     }
     const float scale = 1.5f;
     DeviceBuffer dl = upload(logits), db = upload(bias), di = upload(image_bias),
-                 dm = upload(image), ids(std::size_t(tokens) * kTopK * 4),
-                 weights(std::size_t(tokens) * kTopK * 4);
-    k::route(as<float>(dl), as<float>(db), tokens, kExperts, kTopK, scale, as<std::int32_t>(ids),
+                 dm = upload(image), ids(std::size_t(tokens) * top * 4),
+                 weights(std::size_t(tokens) * top * 4);
+    k::route(as<float>(dl), as<float>(db), tokens, kExperts, top, scale, as<std::int32_t>(ids),
              as<float>(weights), nullptr, images ? as<float>(di) : nullptr,
              images ? as<std::uint8_t>(dm) : nullptr);
     sync("route");
-    const auto got_ids = download<std::int32_t>(ids, std::size_t(tokens) * kTopK);
-    const auto got_w   = download<float>(weights, std::size_t(tokens) * kTopK);
+    const auto got_ids = download<std::int32_t>(ids, std::size_t(tokens) * top);
+    const auto got_w   = download<float>(weights, std::size_t(tokens) * top);
     std::size_t wrong = 0, close = 0;
     double worst = 0.0;
     for (int t = 0; t < tokens; ++t) {
@@ -1806,16 +1932,16 @@ void route(int tokens, bool ties, std::mt19937& rng, bool images = false) {
         // Choices within FP32's reach of each other may fall either way: those rows' ids are not
         // judged, unless they are the exact ties of equal inputs.
         bool ambiguous = false;
-        for (int i = 0; !ties && i < kTopK; ++i) {
+        for (int i = 0; !ties && i < top; ++i) {
             ambiguous = ambiguous || sel[std::size_t(order[std::size_t(i)])] -
                                              sel[std::size_t(order[std::size_t(i) + 1])] <
                                          1e-5;
         }
         close += ambiguous ? 1 : 0;
         double sum = 0.0;
-        for (int i = 0; i < kTopK; ++i) { sum += s[std::size_t(order[std::size_t(i)])]; }
-        for (int i = 0; i < kTopK; ++i) {
-            const std::size_t at = std::size_t(t) * kTopK + i;
+        for (int i = 0; i < top; ++i) { sum += s[std::size_t(order[std::size_t(i)])]; }
+        for (int i = 0; i < top; ++i) {
+            const std::size_t at = std::size_t(t) * top + i;
             if (!ambiguous) { wrong += got_ids[at] != order[std::size_t(i)] ? 1 : 0; }
             const double want = s[std::size_t(order[std::size_t(i)])] / (sum + 1e-20) * scale;
             if (!ambiguous) { worse(worst, std::fabs(got_w[at] - want) / want); }
@@ -2499,7 +2625,7 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
         gguf::moe_sort_routes(as<std::int32_t>(d_ids), pairs, kExperts, d_routing.p, nullptr);
 
     const std::size_t sums = std::size_t(tokens) * kHidden;
-    DeviceBuffer d_gu(std::size_t(pairs) * 2 * kWidth * 4), d_middle(std::size_t(pairs) * kWidth * 2),
+    DeviceBuffer d_gu(std::size_t(pairs) * 2 * kWidth * 4),
         d_act(gguf::vector_activation_bytes(kWidth, pairs)), d_fixed(sums * 8);
     const int chunk = tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : 8;
     const auto gpu  = [&](const gguf::MoeRouting& part) {
@@ -2513,10 +2639,8 @@ void cpu_experts(const char* name, QType gate_up_type, QType down_type, int toke
         const int max_active = std::min(pairs, kExperts);
         gguf::moe_vector_product(ops::detail::gguf_type(gate_up_type), gu_table, part, max_active,
                                  kTopK, kTopK, d_xq.p, tokens, rows, chunk, nullptr);
-        k::clamped_swiglu(as<float>(d_gu), 2 * kWidth, pairs, kWidth, limit, as<float>(d_scale),
-                          kTopK, as<bf16>(d_middle), kWidth, nullptr);
-        gguf::quantize_vector_activation(as<bf16>(d_middle), kWidth, pairs, nullptr, d_act.p,
-                                         nullptr);
+        k::clamped_swiglu_vector(as<float>(d_gu), 2 * kWidth, pairs, kWidth, limit,
+                                 as<float>(d_scale), kTopK, d_act.p, nullptr);
         gguf::moe_vector_product(ops::detail::gguf_type(down_type), down_table, part, max_active, 1,
                                  kTopK, d_act.p, pairs, out, chunk, nullptr);
     };
@@ -2622,6 +2746,13 @@ int main() {
             gemm(24, 2, 5200, own);
         }
 
+        swiglu_vector_q8();
+        swiglu_vector_oracle(1, 1);
+        swiglu_vector_oracle(8, kTopK);
+        swiglu_vector_oracle(4, 16);
+        swiglu_vector_oracle(9, 8);
+        swiglu_vector_oracle(64, 16);
+        local_vector_routes();
         hyper_connections(3, 20, rng);
         hyper_connections(1, 1, rng);
         hyper_connections(9, 3, rng);
@@ -2731,6 +2862,7 @@ int main() {
         route(1, true, rng);
         route(9, true, rng);
         route(9, false, rng, true);
+        route(9, false, rng, true, 16);
         route_nan(rng);
         swiglu(5, true, rng);
         swiglu(3, false, rng);
