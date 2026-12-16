@@ -12,12 +12,12 @@
 #include "models/expert_profile.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/processor.h"
+#include "models/qwen3_5/program/vision_embedding_key.h"
 #include "ninfer/ops/argmax.h"
 #include "ninfer/ops/logprob_topk.h"
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
-#include "ninfer/ops/target_logprobs.h"
 #include "runtime/contract/draft_sampling.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -34,8 +34,10 @@
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -192,7 +194,7 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                     "over several with --tensor-parallel");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
+    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     inspect.complete();
     install_device_route_profile_for(options, device);
     StartupPhaseScope materialize(options.startup_observer, StartupPhase::TargetPlan);
@@ -209,7 +211,8 @@ ConstructedGemma4 construct_gemma4(const EngineOptions& options, DeviceContext& 
                                      .assistant = mtp,
                                      .vision    = vision,
                                      .experts   = options.expert_residency,
-                                     .expert_host_bytes = options.hybrid_experts.host_bytes};
+                                     .expert_host_bytes = options.hybrid_experts.host_bytes,
+                                     .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes}};
     if (dspine) { load.dspine = speculative.draft_model; }
     if (dflash) { load.dflash = spec; }
     // Expert parallelism: the routed experts divided over the devices, everything else on the
@@ -645,6 +648,7 @@ struct Gemma4Core::Impl {
     const std::chrono::milliseconds pending_timeout;
     const std::uint32_t domain;
     const bool structured_output;
+    const models::qwen3_5::VisionEmbeddings encoded_media;
     const bool reuse_prefixes;
     const std::uint32_t drafts;       // the drafter's drafts a round; 0 without speculation
     const std::uint32_t lookup_ngram; // --lookup-ngram: tokens a context lookup matches; 0 is off
@@ -740,6 +744,7 @@ struct Gemma4Core::Impl {
           pending_timeout(options.pending_timeout_ms),
           domain(i.model->resources().public_token_count),
           structured_output(options.structured_output),
+          encoded_media(i.frontend.vision_embedding_cache(), options),
           reuse_prefixes(i.executor->options().checkpoints), drafts(i.executor->draft_tokens()),
           lookup_ngram(options.speculative.lookup_ngram),
           lookup_drafts(i.executor->options().lookup_tokens),
@@ -749,8 +754,7 @@ struct Gemma4Core::Impl {
                  options.speculative.backend == SpeculativeBackend::DSpark),
           backend(options.speculative.backend),
           draft_floor(options.speculative.draft_min_p.value_or(0.0F)),
-          diagnostics(options.diagnostic_observer),
-          slots(i.executor->options().sequences),
+          diagnostics(options.diagnostic_observer), slots(i.executor->options().sequences),
           decode_rounds_per_prefill(
               options.decode_rounds_per_prefill != 0
                   ? options.decode_rounds_per_prefill
@@ -1662,33 +1666,45 @@ struct Gemma4Core::Impl {
     }
 
     // The media units of prompt tokens [begin, end), item by item, consecutive units of an item
-    // together; each lies whole in the range. With the CPU tower their soft tokens are computed
-    // here, into `host`, which must outlive the forward pass.
-    std::vector<models::gemma4::ChunkMedia> chunk_media(Request& r, std::uint32_t begin,
-                                                        std::uint32_t end,
-                                                        std::vector<std::vector<std::uint16_t>>& host) {
+    // together; each lies whole in the range. A unit whose soft tokens the cache holds carries
+    // them; the CPU tower computes the others' here. `host` keeps both and must outlive the forward
+    // pass.
+    std::vector<models::gemma4::ChunkMedia>
+    chunk_media(Request& r, std::uint32_t begin, std::uint32_t end,
+                std::vector<runtime::VisionEmbeddingLease>& host) {
         std::vector<models::gemma4::ChunkMedia> out;
         if (r.media.empty()) { return out; }
         const auto& data = models::qwen3_5::PreparedPromptAccess::view(r.prompt);
         const auto& vc   = *instance.model->vision_config();
         const std::size_t features = vc.patch_features();
+        const std::size_t hidden   = instance.model->config().hidden_size;
         for (std::size_t i = 0; i < data.vision_items.size(); ++i) {
             const auto& item  = data.vision_items[i];
             const int gw = item.grid.width, gh = item.grid.height;
-            const std::size_t per_unit = std::size_t(gw) * gh;
-            const auto patches         = data.media_payloads.at(i)->span();
+            const std::size_t unit_values = std::size_t(gw) * gh * features;
+            const auto& payload           = *data.media_payloads.at(i);
             std::optional<models::gemma4::ChunkMedia> run;
             std::size_t first_unit = 0;
             const auto flush = [&] {
                 if (!run) { return; }
                 const std::size_t units = run->rows.size();
-                run->patches = patches.subspan(first_unit * per_unit * features,
-                                               units * per_unit * features);
+                run->patches =
+                    payload.span().subspan(first_unit * unit_values, units * unit_values);
                 if (instance.cpu_vision) {
-                    const auto start = Clock::now();
-                    host.push_back(instance.cpu_vision->encode(run->patches, int(units), gw, gh));
+                    const auto start  = Clock::now();
+                    const auto tokens = std::make_shared<const std::vector<std::uint16_t>>(
+                        instance.cpu_vision->encode(run->patches, int(units), gw, gh));
                     r.vision_seconds += seconds(start, Clock::now());
-                    run->embeddings = host.back();
+                    const std::size_t each = tokens->size() / units;
+                    for (std::size_t u = 0; encoded_media.cache && u < units; ++u) {
+                        if (run->keys[u].elements() != each) { continue; }
+                        encoded_media.cache->capture(
+                            run->keys[u], [&](std::span<std::uint16_t> unit) {
+                                std::copy_n(tokens->data() + u * each, each, unit.data());
+                            });
+                    }
+                    host.push_back({{tokens, tokens->data()}, tokens->size()});
+                    run->embeddings = host.back().span();
                     run->patches    = {};
                 }
                 out.push_back(std::move(*run));
@@ -1704,13 +1720,26 @@ struct Gemma4Core::Impl {
                     flush();
                     continue;
                 }
+                const auto row = static_cast<std::uint32_t>(span.begin - begin);
+                const runtime::VisionEmbeddingKey key =
+                    encoded_media.key(item, payload, unit * unit_values, span.count, hidden);
+                if (key.elements() != 0) {
+                    if (auto kept = encoded_media.cache->lookup(key)) {
+                        flush();
+                        out.push_back(
+                            {.grid_w = gw, .grid_h = gh, .embeddings = kept.span(), .rows = {row}});
+                        host.push_back(std::move(kept));
+                        continue;
+                    }
+                }
                 if (!run) {
                     run.emplace();
                     run->grid_w = gw;
                     run->grid_h = gh;
                     first_unit  = unit;
                 }
-                run->rows.push_back(static_cast<std::uint32_t>(span.begin - begin));
+                run->rows.push_back(row);
+                run->keys.push_back(key);
             }
             flush();
         }
@@ -2064,13 +2093,14 @@ struct Gemma4Core::Impl {
         auto& executor      = *instance.executor;
         const auto prompt_n = static_cast<std::uint32_t>(r.prompt_tokens.size());
         const auto chunk    = std::span<const TokenId>(r.prompt_tokens).subspan(r.prefilled, n);
-        std::vector<std::vector<std::uint16_t>> host_embeddings;
+        std::vector<runtime::VisionEmbeddingLease> host_embeddings;
         const auto media = chunk_media(r, r.prefilled, r.prefilled + n, host_embeddings);
         // A chunk before the prompt's end leaves no logits: its last block only writes its keys
         // and values.
         executor.forward(r.slot, chunk, r.prefilled + n < prompt_n ? 0U : 1U, media,
-                         prefill_state_at(r));
-        if (!media.empty() && !instance.cpu_vision) {
+                         prefill_state_at(r), encoded_media.cache);
+        if (std::any_of(media.begin(), media.end(),
+                        [](const auto& item) { return item.embeddings.empty(); })) {
             r.vision_seconds += executor.last_media_seconds();
         }
         end_prefill(request, n, 0, 1);
@@ -3294,46 +3324,14 @@ struct Gemma4Core::Impl {
             ++first_target;
         }
         tokens.insert(tokens.end(), window.begin(), window.end());
-        const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
-        const std::uint32_t chunk = std::min<std::uint32_t>(
-            executor.options().prefill_chunk, models::gemma4::Executor::kMaxLogitRows);
         executor.reset(0);
         slots[0].fed.clear();
         slots[0].anchor.clear();
         slots[0].media.clear();
         slots[0].anchor_media.clear();
-        std::vector<float> out;
-        out.reserve(n - first_target);
-        for (std::uint32_t at = 0; at + 1 < n; at += chunk) {
-            const std::uint32_t count = std::min(chunk, n - 1 - at);
-            // A chunk before the first target only extends the context.
-            executor.forward(0, std::span<const TokenId>(tokens).subspan(at, count),
-                             first_target > at + count ? 0U : count);
-            const std::uint32_t first_row = first_target > at + 1 ? first_target - at - 1 : 0;
-            if (first_row >= count) { continue; }
-            const std::uint32_t rows = count - first_row;
-            std::vector<std::int32_t> targets(rows);
-            for (std::uint32_t i = 0; i < rows; ++i) {
-                targets[i] = tokens[at + 1 + first_row + i];
-            }
-            const cudaStream_t stream = executor.head_stream();
-            CUDA_CHECK(cudaMemcpyAsync(score_targets.p, targets.data(), rows * 4,
-                                       cudaMemcpyHostToDevice, stream));
-            const Tensor all = executor.logits(count);
-            const Tensor logits(static_cast<__nv_bfloat16*>(all.data) +
-                                    std::size_t(first_row) * all.ne[0],
-                                DType::BF16, {all.ne[0], static_cast<std::int32_t>(rows)});
-            const Tensor target_ids(score_targets.p, DType::I32, {static_cast<std::int32_t>(rows)});
-            Tensor result(score_out.p, DType::FP32, {static_cast<std::int32_t>(rows)});
-            ops::target_logprobs(logits, target_ids, static_cast<std::int32_t>(domain), result,
-                                 stream);
-            std::vector<float> host(rows);
-            CUDA_CHECK(cudaMemcpyAsync(host.data(), score_out.p, rows * 4, cudaMemcpyDeviceToHost,
-                                       stream));
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
-            instance.executor->check_experts();
-            out.insert(out.end(), host.begin(), host.end());
-        }
+        std::vector<float> out = score_window(executor, tokens, first_target,
+                                              static_cast<std::int32_t>(domain), score_targets,
+                                              score_out);
         save_expert_profile();
         return out;
     }
@@ -3457,6 +3455,11 @@ std::uint32_t Gemma4Core::erase_slot(std::uint32_t slot, const std::string& expe
     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
         return erase_slot_session(*impl_, slot, expected_digest);
     });
+}
+
+void Gemma4Core::clear_context_cache() {
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
+                             [&] { runtime::clear_context_cache(*impl_); });
 }
 
 std::vector<SlotState> Gemma4Core::slot_states() const {

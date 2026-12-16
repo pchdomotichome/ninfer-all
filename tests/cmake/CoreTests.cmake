@@ -16,6 +16,7 @@ ninfer_add_test(ninfer_multi_gpu_test
           "${CMAKE_CURRENT_LIST_DIR}/../test_stage_plan.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_tensor_split.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_peer_preflight.cpp"
+          "${CMAKE_CURRENT_LIST_DIR}/../test_gpu_socket.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_kv_cache_ranks.cpp"
           "${CMAKE_CURRENT_LIST_DIR}/../test_stage_link.cu"
           "${CMAKE_CURRENT_LIST_DIR}/../test_tensor_parallel.cu"
@@ -69,6 +70,10 @@ set_tests_properties(
 
 ninfer_add_test(ninfer_disk_kv_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_disk_kv_store.cpp"
+  LIBRARIES ninfer_core)
+
+ninfer_add_test(ninfer_snapshot_file_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_snapshot_file.cpp"
   LIBRARIES ninfer_core)
 
 ninfer_add_test(ninfer_file_read_queue_test
@@ -140,6 +145,10 @@ ninfer_add_test(ninfer_kv_cache_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_cache.cpp"
   LIBRARIES ninfer_core)
 
+ninfer_add_test(ninfer_device_readback_test
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_device_readback.cpp"
+  LIBRARIES ninfer_core)
+
 ninfer_add_test(ninfer_state_store_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_state_store.cpp"
   LIBRARIES ninfer_core)
@@ -153,6 +162,7 @@ set_tests_properties(
   ninfer_decode_graph_test
   ninfer_arena_test
   ninfer_kv_cache_test
+  ninfer_device_readback_test
   ninfer_state_store_test
   PROPERTIES SKIP_RETURN_CODE 77)
 

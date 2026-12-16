@@ -26,6 +26,7 @@
 #include "models/qwen3_5/measurement.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/weight_values.h"
 #include "runtime/contract/rope_scaling.h"
 
 #include <algorithm>
@@ -838,7 +839,7 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     std::vector<std::filesystem::path> overlays;
     if (!options.loop_depth.adapter.empty()) { overlays.push_back(options.loop_depth.adapter); }
     const auto retained_reader =
-        std::make_shared<artifact::Reader>(options.artifact_path, overlays);
+        std::make_shared<artifact::Reader>(options.artifact_path, overlays, weight_values(options));
     const artifact::Reader& reader = *retained_reader;
     inspect.complete();
     // An automatic draft head is the artifact's optimized proposal head when it stores one: it
@@ -1327,7 +1328,8 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
     StartupPhaseScope program(options.startup_observer, StartupPhase::ProgramInitialize);
     instance->program = models::qwen3_5::create_program(
         instance->parameters, std::move(sequence), device, options.startup_observer,
-        std::move(experts), instance->steering.get());
+        std::move(experts), instance->steering.get(),
+        {instance->frontend.vision_embedding_cache(), options});
     if (const std::string routes = instance->program->tensor_parallel_routes(); !routes.empty()) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info, "%s",
                            routes.c_str());

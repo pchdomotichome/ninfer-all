@@ -2,6 +2,7 @@
 
 #include "product/media_acquire/acquire.h"
 #include "serve/console_log.h"
+#include "serve/request_capacity.h"
 #include "serve/structured_output.h"
 #include "serve/translate.h"
 
@@ -11,22 +12,12 @@
 #include <chrono>
 #include <cstddef>
 #include <iterator>
-#include <mutex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 
 namespace ninfer::serve {
-
-struct RequestCapacity {
-    explicit RequestCapacity(std::size_t limit) : maximum(limit) {}
-
-    std::mutex mutex;
-    std::size_t active = 0;
-    std::size_t peak   = 0;
-    const std::size_t maximum;
-};
 
 struct RequestLifetime {
     RequestLifetime(std::shared_ptr<RequestCapacity> owner,
@@ -35,8 +26,8 @@ struct RequestLifetime {
         : capacity(std::move(owner)), started(begin), deadline(limit) {}
 
     ~RequestLifetime() {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
+        capacity->release(
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count());
     }
 
     std::shared_ptr<RequestCapacity> capacity;
@@ -325,6 +316,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.vision_adaptive_video         = options.vision_adaptive_video;
     engine_options.cuda_graph_mode          = options.cuda_graph_mode;
     engine_options.gpu_clock_floor_mhz      = options.gpu_clock_floor_mhz;
+    engine_options.memory_plan              = options.memory_plan;
     engine_options.lm_head_q4               = options.lm_head_q4;
     engine_options.lm_head_q6               = options.lm_head_q6;
     engine_options.embedding_q4             = options.embedding_q4;
@@ -349,6 +341,7 @@ ninfer::EngineOptions make_engine_options(const ServeOptions& options) {
     engine_options.fp8_fuse_rmsnorm         = options.fp8_fuse_rmsnorm;
     engine_options.fp8_fuse_gated_norm      = options.fp8_fuse_gated_norm;
     engine_options.ada_fp8                  = options.ada_fp8;
+    engine_options.ada_fp8_fallback         = options.ada_fp8_fallback;
     engine_options.nvfp4_w4a8_int           = options.nvfp4_w4a8_int;
     engine_options.nvfp4_w4a16              = options.nvfp4_w4a16;
     engine_options.prefill_cublas           = options.prefill_cublas;
@@ -457,15 +450,9 @@ void GenerationService::refuse_family_options() const {
     }
 }
 
-std::size_t GenerationService::admitted_requests() const {
-    std::lock_guard lock(request_capacity_->mutex);
-    return request_capacity_->active;
-}
+std::size_t GenerationService::admitted_requests() const { return request_capacity_->active(); }
 
-std::size_t GenerationService::peak_admitted_requests() const {
-    std::lock_guard lock(request_capacity_->mutex);
-    return request_capacity_->peak;
-}
+std::size_t GenerationService::peak_admitted_requests() const { return request_capacity_->peak(); }
 
 std::shared_ptr<RequestLifetime>
 GenerationService::acquire_request_lifetime(DeadlinePolicy deadline_policy) const {
@@ -477,23 +464,20 @@ GenerationService::acquire_lifetime(const std::shared_ptr<RequestCapacity>& capa
                                     DeadlinePolicy deadline_policy,
                                     const char* full_message) const {
     const auto started = Clock::now();
-    {
-        std::lock_guard lock(capacity->mutex);
-        if (capacity->active >= capacity->maximum) {
-            throw_request_error(ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
-        }
-        ++capacity->active;
-        capacity->peak = std::max(capacity->peak, capacity->active);
+    if (!capacity->acquire()) {
+        ApiError error = request_error_to_api_error(
+            ninfer::RequestError(RequestErrorKind::Overloaded, full_message));
+        error.retry_after_seconds = capacity->retry_after_seconds();
+        throw ApiException(std::move(error));
     }
+    const Clock::time_point deadline =
+        deadline_policy == DeadlinePolicy::UnboundedStartup
+            ? Clock::time_point::max()
+            : started + std::chrono::milliseconds(options_.pending_timeout_ms);
     try {
-        const Clock::time_point deadline =
-            deadline_policy == DeadlinePolicy::UnboundedStartup
-                ? Clock::time_point::max()
-                : started + std::chrono::milliseconds(options_.pending_timeout_ms);
         return std::make_shared<RequestLifetime>(capacity, started, deadline);
     } catch (...) {
-        std::lock_guard lock(capacity->mutex);
-        --capacity->active;
+        capacity->release(0);
         throw;
     }
 }
@@ -797,6 +781,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
             request_options.execution.thinking.budget = request.thinking_budget
                                                             ? request.thinking_budget
                                                             : options_.default_thinking_budget;
+            request_options.execution.thinking.answer_reserve = options_.thinking_answer_reserve;
             request_options.execution.thinking.loop = options_.reasoning_loop;
             prepared.thinking_budget                = request_options.execution.thinking.budget;
         }
@@ -806,6 +791,7 @@ StagedRequest GenerationService::stage_impl(const GenerationRequest& incoming,
                 request_options.execution.thinking.answer_now->mark_answering();
             }
             request_options.execution.thinking.budget.reset();
+            request_options.execution.thinking.answer_reserve = 0;
             prepared.thinking_budget.reset();
             prepared.effective_thinking_budget.reset();
         }

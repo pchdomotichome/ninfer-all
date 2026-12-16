@@ -755,7 +755,8 @@ private:
 
 bool NgramTableReader::warm(std::uint64_t reserve_bytes) {
 #ifdef __linux__
-    if (warmer_ || options_.residency == NgramResidency::Ram || options_.io != NgramIo::Buffered ||
+    if (warmer_ || options_.zero_rows || options_.residency == NgramResidency::Ram ||
+        options_.io != NgramIo::Buffered ||
         !Warmer::fits(layout_.rows * layout_.row_bytes, reserve_bytes)) {
         return false;
     }
@@ -871,6 +872,7 @@ void NgramTableReader::read(std::uint64_t offset, std::uint8_t* destination,
 
 void NgramTableReader::load(std::uint64_t first, std::uint64_t count,
                             std::uint8_t* destination) const {
+    if (options_.zero_rows) { return; }
     const std::uint64_t rb    = layout_.row_bytes;
     const std::uint64_t piece = std::max<std::uint64_t>(1, kLoadChunk / rb);
     pool_->run(static_cast<std::size_t>((count + piece - 1) / piece), [&](std::size_t i) {
@@ -880,7 +882,19 @@ void NgramTableReader::load(std::uint64_t first, std::uint64_t count,
     });
 }
 
+// Refuses `bytes` of rows that host memory cannot hold now. A process in a container that fills its
+// memory limit does not fail: the kernel reclaims its pages without end.
+static void require_host_memory(std::uint64_t bytes) {
+    if (const auto available = available_host_memory_bytes(); available && bytes > *available) {
+        throw std::runtime_error("n-gram table: " + mib(bytes) + " of rows in RAM exceed the " +
+                                 mib(*available) +
+                                 " of host memory available; disk residency reads the rows from "
+                                 "the table's file, and ram-hot keeps the most used ones");
+    }
+}
+
 void NgramTableReader::load_resident() {
+    require_host_memory(layout_.rows * layout_.row_bytes);
     resident_ = std::make_unique<Memory>(layout_.rows * layout_.row_bytes);
     load(0, layout_.rows, resident_->data());
     if (options_.lock) { resident_->lock(); }
@@ -928,7 +942,12 @@ void NgramTableReader::load_hot() {
     }
     resident_rows_ = running;
     if (running == 0) { return; }
+    require_host_memory(running * rb);
     resident_ = std::make_unique<Memory>(running * rb);
+    if (options_.zero_rows) {
+        if (options_.lock) { resident_->lock(); }
+        return;
+    }
     // The hot rows in row order, which is their order in RAM.
     std::vector<std::uint32_t> by_slot;
     by_slot.reserve(static_cast<std::size_t>(running));

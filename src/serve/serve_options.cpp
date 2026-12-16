@@ -174,6 +174,7 @@ std::string read_ui_settings(const char* path) {
 // Spellings of one setting: a later layer's option replaces an earlier layer's other spelling.
 constexpr product::SettingAlias kSettingAliases[] = {
     {"device", "devices"},
+    {"copies", "devices"},
     {"vram-headroom-mib", "kv-headroom-mib"},
     {"full-draft-head", "lm-head-draft"},
     {"vision-offload", "vision-residency"},
@@ -221,17 +222,19 @@ std::string serve_usage_text(const char* argv0) {
            "MODEL & CONTEXT\n"
            "  --max-context N               logical context ceiling of each request (default\n"
            "                                8192)\n"
-           "  --max-concurrency N|auto      requests decoded together, 1..64 (default 1); at\n"
-           "                                most 8 with --spec and for the families with an\n"
-           "                                Engine core of their own; auto: the most whose\n"
+           "  --max-concurrency N|auto      requests decoded together, 1..64 (default 1)\n"
+           "                                up to 8 if --spec is neither none nor mtp\n"
+           "                                auto: the most requests whose\n"
            "                                states and --max-context KV windows fit\n"
            "  --prefill-chunk N             prefill chunk in tokens, a multiple of 128\n"
-           "                                (default 1024; 4096 for native MoE experts\n"
-           "                                in host memory or files; 2048 for\n"
-           "                                DeepSeek-V4.1); with an int8 or rk* KV cache\n"
-           "                                a Qwen3.5-core model runs the nearby multiple\n"
-           "                                of 128 that best fills the GPU's attention\n"
-           "                                waves (up to 256 more)\n" +
+           "                                (default 1024; up to 4096 for one sequence of\n"
+           "                                Qwen4 or Flash-Next with every expert on one\n"
+           "                                GPU; 4096 for native MoE experts in host\n"
+           "                                memory or files; 2048 for DeepSeek-V4.1);\n"
+           "                                with an int8 or rk* KV cache a Qwen3.5-core\n"
+           "                                model runs the nearby multiple of 128 that\n"
+           "                                best fills the GPU's attention waves (up to\n"
+           "                                256 more)\n" +
            std::string(ninfer::product::kPrefillTailHelp) +
            std::string(ninfer::product::kIq1mExpertsHelp) +
            "  --decode-rounds-per-prefill N decode rounds after each prefill chunk while\n"
@@ -253,6 +256,9 @@ std::string serve_usage_text(const char* argv0) {
            "  --device N                    CUDA device index (default 0)\n"
            "  --devices A,B,...             one pipeline stage per listed device, 2..8;\n"
            "                                excludes --device\n"
+           "  --copies \"A;B,C;...\"         one copy of the model per device list, 2..8, each\n"
+           "                                with its own lanes and caches, behind one name; a\n"
+           "                                conversation returns to the copy that read it\n"
            "  --stage-layers A,B,...        layers per stage in --devices order (default:\n"
            "                                split by free memory)\n"
            "  --tensor-parallel             the --devices share every layer: GDN heads, KV\n"
@@ -286,6 +292,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --cuda-graph-allowance-mib N  CUDA Graph driver-state allowance taken from the\n"
            "                                KV sizing budget (default 0: computed per\n"
            "                                profile)\n"
+           "  --memory-plan                 report the memory this start takes, on every device\n"
+           "                                and the host, without reading the weights, and exit\n"
            "  --gpu-clock-floor MHZ         hold the GPUs' graphics clock at MHZ or more while\n"
            "                                requests run, so pipeline stages do not wait at\n"
            "                                idle clocks (needs administrator or root rights)\n"
@@ -320,6 +328,11 @@ std::string serve_usage_text(const char* argv0) {
            "                                it set refuses a build without the sm_89 A8 unit\n"
            "                                (NINFER_SM89_FP8), or a pipeline rank that is\n"
            "                                neither Blackwell nor sm_89\n"
+           "  --ada-fp8-fallback int8|a16  Qwen4Exp FP8 expert fallback when the FP8 A8\n"
+           "                                route is not live: a16 (default) runs the A16\n"
+           "                                expert route on the stored E4M3 codes -- exact\n"
+           "                                widening, FP32 row scale, slots stay FP8-sized;\n"
+           "                                int8 re-quantizes to Q8 group-32 (lossy, small slots)\n"
            "  --nvfp4-w4a8-int              NVFP4 weights on int8 tensor cores (W4A8),\n"
            "                                prefill and decode alike\n"
            "  --nvfp4-w4a16                 native-FP4 cards: NVFP4 weights on the A16\n"
@@ -623,22 +636,26 @@ std::string serve_usage_text(const char* argv0) {
            "                                --spec 8 on Flint and beside Qwen4-35B-A3B's MTP)\n"
            "  --lookup-draft-tokens N       drafts a context lookup proposes a round, apart\n"
            "                                from --draft-tokens: 1..63 on Flash-Next's family\n"
-           "                                (past 15 one request of device experts on one\n"
-           "                                device), 1..7 where a family verifies at most 7\n"
+           "                                (past 15 with device-resident GGUF experts on\n"
+           "                                one device), 1..7 where a family verifies at most 7\n"
            "                                (default 31 on a wide route, 7 elsewhere, 3 on\n"
            "                                Inkling 2, DeepSeek-V4.1 and Hy4-Flash)\n"
            "\n"
            "VISION (off by default)\n"
            "  --vision                      accept images and video and load the Vision GPU\n"
            "                                allocations\n"
-           "  --vision-residency resident|overlay|cpu\n"
+           "  --vision-residency auto|resident|overlay|cpu\n"
            "                                overlay keeps the Vision tower in host memory\n"
            "                                and borrows device memory per image (alias\n"
            "                                --vision-offload); cpu runs it on CPU threads\n"
            "                                with no device Vision memory, and caps\n"
-           "                                --vision-max-merged at 256 unless given\n"
+           "                                --vision-max-merged at 256 unless given; auto\n"
+           "                                (the default) is overlay with the routed\n"
+           "                                experts off the device, resident otherwise\n"
            "  --vision-cpu                  --vision with --vision-residency cpu\n"
-           "  --vision-embedding-cache      reuse Qwen4/Flash-Next Vision outputs in RAM (default off)\n"
+           "  --no-vision-embedding-cache   encode repeated images and videos again instead\n"
+           "                                of keeping the tower's output in the media\n"
+           "                                cache (default: kept)\n"
            "  --vision-adaptive-video       opt-in Qwen4/Flash-Next video geometry\n"
            "                                (default off; preserves frame sampling)\n"
            "  --vision-max-merged N         merged tokens of one media item, 64..16384\n"
@@ -682,6 +699,10 @@ std::string serve_usage_text(const char* argv0) {
            "                                prompts\n"
            "  --default-thinking-budget N   cap model-origin thinking of thinking requests;\n"
            "                                control tokens count toward the output limit\n"
+           "  --thinking-answer-reserve N   output tokens a thinking request keeps for its\n"
+           "                                answer, whatever its budget, at most a third of\n"
+           "                                its output limit: reasoning still open there closes\n"
+           "                                as at a budget (default 512; 0: off)\n"
            "  --thinking-budget-message TEXT\n"
            "                                notice a request gets at its thinking budget;\n"
            "                                the canonical </think> close is appended when\n"
@@ -816,6 +837,31 @@ std::vector<int> parse_device_list(std::string_view value) {
     // Repeated ids are deliberately permitted: they put several stages on one card, which saves no
     // memory but exercises the whole split path on a single-GPU machine.
     return devices;
+}
+
+// "0;1,2": one copy of the model on device 0 and one on devices 1 and 2.
+std::vector<std::string> parse_copies(std::string_view value) {
+    std::vector<std::string> copies;
+    std::vector<int> seen;
+    for (;;) {
+        const std::size_t end = value.find(';');
+        copies.emplace_back(value.substr(0, end));
+        for (const int device : parse_device_list(copies.back())) {
+            if (std::find(seen.begin(), seen.end(), device) != seen.end()) {
+                throw std::invalid_argument("--copies names device " + std::to_string(device) +
+                                            " twice");
+            }
+            seen.push_back(device);
+        }
+        if (end == std::string_view::npos) { break; }
+        value.remove_prefix(end + 1);
+    }
+    if (copies.size() < 2 || copies.size() > kMaximumDevices) {
+        throw std::invalid_argument("--copies takes between two and " +
+                                    std::to_string(kMaximumDevices) +
+                                    " device lists separated by ';'");
+    }
+    return copies;
 }
 
 // "30,34": the layers each pipeline stage owns, one count per device in --devices. Whether they add
@@ -1409,6 +1455,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             device_explicit = true;
             continue;
         }
+        if (arg == "--copies") {
+            options.copies = parse_copies(require_value("--copies"));
+            continue;
+        }
         if (arg == "--devices") {
             options.devices = parse_device_list(require_value("--devices"));
             continue;
@@ -1564,6 +1614,15 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             options.default_thinking_budget = static_cast<std::uint32_t>(budget);
             continue;
         }
+        if (arg == "--thinking-answer-reserve") {
+            const std::uint64_t reserve =
+                parse_u64(require_value("--thinking-answer-reserve"), "thinking-answer-reserve");
+            if (reserve > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("--thinking-answer-reserve is out of range");
+            }
+            options.thinking_answer_reserve = static_cast<std::uint32_t>(reserve);
+            continue;
+        }
         if (arg == "--default-reasoning-effort") {
             const std::string value = require_value("--default-reasoning-effort");
             const auto effort       = parse_requested_reasoning_effort(value);
@@ -1591,21 +1650,24 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         }
         if (arg == "--vision-residency") {
             const std::string_view mode = require_value("--vision-residency");
-            if (mode == "resident") {
+            if (mode == "auto") {
+                options.vision_residency = VisionResidency::Auto;
+            } else if (mode == "resident") {
                 options.vision_residency = VisionResidency::Resident;
             } else if (mode == "overlay") {
                 options.vision_residency = VisionResidency::Overlay;
             } else if (mode == "cpu") {
                 options.vision_residency = VisionResidency::Cpu;
             } else {
-                throw std::invalid_argument("--vision-residency must be resident, overlay or cpu");
+                throw std::invalid_argument(
+                    "--vision-residency must be auto, resident, overlay or cpu");
             }
             continue;
         }
         if (product::switch_option(arg, "vision-cpu", [&](bool on) {
                 // The gzenz fork's switch for Vision on CPU threads.
                 if (on) { options.enable_vision = true; }
-                options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Resident;
+                options.vision_residency = on ? VisionResidency::Cpu : VisionResidency::Auto;
             })) {
             continue;
         }
@@ -1651,6 +1713,10 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
                 throw std::invalid_argument("--gpu-clock-floor must be in [1, 5000] MHz");
             }
             options.gpu_clock_floor_mhz = static_cast<std::uint32_t>(mhz);
+            continue;
+        }
+        if (arg == "--memory-plan") {
+            options.memory_plan = true;
             continue;
         }
         if (arg == "--cuda-graph-allowance-mib") {
@@ -1849,6 +1915,17 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
             continue;
         }
         if (product::switch_option(arg, "ada-fp8", [&](bool on) { options.ada_fp8 = on; })) {
+            continue;
+        }
+        if (arg == "--ada-fp8-fallback") {
+            const std::string value = require_value("--ada-fp8-fallback");
+            if (value == "int8") {
+                options.ada_fp8_fallback = AdaFp8Fallback::Int8;
+            } else if (value == "a16") {
+                options.ada_fp8_fallback = AdaFp8Fallback::A16;
+            } else {
+                throw std::invalid_argument("--ada-fp8-fallback must be int8 or a16");
+            }
             continue;
         }
         if (product::switch_option(arg, "nvfp4-w4a8-int", [&](bool on) { options.nvfp4_w4a8_int = on; })) {
@@ -2174,6 +2251,23 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     if (!options.devices.empty() && device_explicit) {
         throw std::invalid_argument("--device and --devices are mutually exclusive");
     }
+    if (!options.copies.empty()) {
+        if (device_explicit || !options.devices.empty()) {
+            throw product::OptionConflict({"copies", "devices"},
+                                          "--copies names every copy's devices: it excludes "
+                                          "--device and --devices");
+        }
+        if (options.router()) {
+            throw product::OptionConflict({"copies", "models-dir", "models-preset"},
+                                          "--copies serves one model: give an artifact path");
+        }
+        // The server's own options are checked against the copy with the most devices; each
+        // copy's are parsed again with its devices (copy_options).
+        for (const std::string& devices : options.copies) {
+            std::vector<int> list = parse_device_list(devices);
+            if (list.size() > options.devices.size()) { options.devices = std::move(list); }
+        }
+    }
     if (!options.stage_layers.empty() && options.devices.size() < 2) {
         throw product::OptionConflict(
             {"stage-layers", "devices"}, "--stage-layers needs --devices naming more than one device");
@@ -2282,15 +2376,13 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
     product::apply_automatic_speculation(options.speculative, spec_explicit);
     options.kv_cache_automatic = !kv_dtype_explicit;
     product::validate_speculative_cli_options(options.speculative);
-    if (options.vision_embedding_cache && !options.enable_vision) {
-        throw product::OptionConflict({"vision-embedding-cache", "vision"},
-                                      "--vision-embedding-cache requires --vision");
-    }
     if (options.vision_adaptive_video && !options.enable_vision) {
         throw product::OptionConflict({"vision-adaptive-video", "vision"},
                                       "--vision-adaptive-video requires --vision");
     }
-    if (options.vision_residency != VisionResidency::Resident && !options.enable_vision) {
+    if ((options.vision_residency == VisionResidency::Overlay ||
+         options.vision_residency == VisionResidency::Cpu) &&
+        !options.enable_vision) {
         throw product::OptionConflict({"vision-residency", "vision"},
                                       "--vision-residency overlay or cpu requires --vision");
     }
@@ -2330,6 +2422,11 @@ ServeOptions parse_serve_arguments(bool artifact_given, const std::vector<std::s
         throw std::invalid_argument(
             "router mode takes its models from --models-dir / --models-preset, not an artifact "
             "path");
+    }
+    if (options.memory_plan && (options.router() || !options.copies.empty())) {
+        throw product::OptionConflict({"memory-plan", "models-dir", "models-preset", "copies"},
+                                      "--memory-plan measures one model on its devices: give an "
+                                      "artifact path without --copies");
     }
     if (options.sleep_idle_seconds != 0 && !options.suspend.enabled && !options.router()) {
         throw product::OptionConflict({"sleep-idle-seconds", "model-suspend"},
@@ -2390,6 +2487,23 @@ ServeOptions parse_serve_options(int argc, char** argv) {
     options.startup_argv =
         product::redact_arguments(std::move(startup), {"--api-key", "--admin-token"});
     return options;
+}
+
+ServeOptions copy_options(const ServeOptions& options, std::size_t index) {
+    product::CommandLine command_line{.program  = options.startup_argv.front(),
+                                      .artifact = options.artifact_path,
+                                      .layers   = options.model_layers};
+    command_line.layers.push_back(
+        {.source = "--copies", .arguments = {"--devices", options.copies.at(index)}});
+    ServeOptions copy = parse_serve_options(command_line);
+    if (index != 0) {
+        const std::string suffix = ".copy" + std::to_string(index + 1);
+        for (std::filesystem::path* path :
+             {&copy.context_cache.hybrid.persistent_file, &copy.context_cache.disk_kv_path}) {
+            if (!path->empty()) { *path += suffix; }
+        }
+    }
+    return copy;
 }
 
 std::string resolve_public_model_id(const ServeOptions& options,

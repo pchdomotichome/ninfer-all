@@ -4,7 +4,7 @@ NInfer runs Tencent's Hy4-Flash (`HYV4FlashForCausalLM`, 125B total / 13B active
 layers) as an explicit model family (`src/models/hy4_flash`, `src/runtime/engine/hy4_flash_core`)
 converted directly from community GGUF releases with their ggml block formats kept as stored.
 
-Hy4-Flash uses the [context cache](serving.md#context-cache-of-the-other-families). Before
+Hy4-Flash uses the [context cache](https://iamwavecut.github.io/ninfer-all/docs/context-cache.html#context-cache-of-the-other-families). Before
 its first prefill step a request can reuse a longer prefix that another request just stored.
 
 ## Architecture
@@ -30,7 +30,7 @@ its first prefill step a request can reuse a longer prefix that another request 
   `IQ4_NL`, or `Q8_0` rows, read via `NgramTableReader` (`--ngram-residency disk|ram|ram-hot`).
   The rows stay in the file by default, so prefer a `Q8_0` Engram shard where one is available; the
   4-bit ones are for machines short of disk space
-  ([which table to use](qwen3-8-flash-next.md#which-table-to-use)).
+  ([which table to use](https://iamwavecut.github.io/ninfer-all/docs/flash-tables.html#which-table-to-use)).
 
 ## Conversion
 
@@ -74,7 +74,7 @@ python3.11 -m tools.convert --model "$hf" --recipe hy4_flash_gguf \
 ## Serving and Placements
 
 To change the number of routed experts per token, see
-[experimental MoE routing](cli.md#experimental-moe-routing).
+[experimental MoE routing](https://iamwavecut.github.io/ninfer-all/docs/options.html#experimental-moe-routing).
 
 ```bash
 # One 24 GB GPU, routed experts in host memory and the separate Engram table on disk.
@@ -104,6 +104,9 @@ Hy4-Flash shares the Qwen3.5 frontend in its Hy4 dialect:
   (or `enable_thinking: false` / `reasoning_effort=off`) disabling reasoning through the official
   chat template.
 - **Tool calls:** `<tool_calls:opensource><tool_call:opensource>NAME<arg_key:opensource>K</arg_key:opensource><arg_value:opensource>V</arg_value:opensource></tool_call:opensource></tool_calls:opensource>`.
+- **Structured output:** a response format constrains the text after `</think:opensource>`; beside
+  tools the response may be a block of the calls above instead. Strict tools are refused with HTTP
+  400.
 - **Default sampling:** `temperature = 0.9`, `top_p = 1.0`, `top_k = 0` (uncapped).
 
 ## Limitations

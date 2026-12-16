@@ -13,8 +13,9 @@ import sys
 from collections.abc import Mapping
 
 from .official_recipes import RECIPES
-from .pipeline import convert
+from .pipeline import convert, describe
 from .proposal import DEFAULT_RANKING, add_official_proposal
+from .qwen3_5 import _TEXT_ARCHITECTURES as QWEN3_5_ARCHITECTURES
 from .qwen3_5 import build_model as build_qwen3_5
 from .qwen4_exp import _ARCHITECTURES as QWEN4_EXP_ARCHITECTURES
 from .qwen4_exp import has_ple as qwen4_has_ple
@@ -26,6 +27,7 @@ from .edge0 import RECIPES as EDGE0_RECIPES
 from .edge0 import Edge0Pack, with_latent_moe
 from .recipe import Recipe
 from .sources.gguf import GGUFFile, open_gguf
+from .sources.lora import LoraSource
 from .sources.safetensors import SafetensorsSource
 from .gguf_blocks import RECIPES as GGUF_RECIPES
 from .gguf_blocks_moe import RECIPES as GGUF_MOE_RECIPES
@@ -51,6 +53,9 @@ from .dspine import RECIPES as DSPINE_RECIPES
 from .dspine import build_model as build_dspine
 from .dspine import is_dspine
 from .dmtp import build_model as build_dmtp, is_dmtp
+from .dexter import RECIPES as DEXTER_RECIPES
+from .dexter import build_model as build_dexter
+from .dexter import is_dexter
 from .ternary import RECIPES as TERNARY_RECIPES
 
 
@@ -159,7 +164,7 @@ def _function(value: str):
     recipes = {**RECIPES, **TERNARY_RECIPES, **GGUF_RECIPES, **GGUF_MOE_RECIPES,
                **QWEN4_EXP_GGUF_RECIPES,
                **EDGE0_RECIPES, **GEMMA4_RECIPES, **FLINT_RECIPES, **DEEPSEEK_V41_RECIPES,
-               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES}
+               **INKLING2_RECIPES, **HY4_FLASH_RECIPES, **DSPINE_RECIPES, **DEXTER_RECIPES}
     if value in recipes:
         return recipes[value]
     filename, function = _recipe_parts(value)
@@ -204,6 +209,8 @@ def main(argv=None):
         metavar="NAME=PATH",
         help="named source such as quantized, dflash, dflash2, mtp (replaces the base MTP head) or "
         "loop (a loop adapter's safetensors, its metadata in the .json of the same name); "
+        "lora=DIR, a PEFT LoRA adapter merged into the weights of --model while they convert "
+        "(the Qwen3.5 core, Qwen3.8-Flash-Next and Qwen4); "
         "for Qwen3.8-Flash-Next pack=FOLDER, an Edge0 release folder, whose skeleton, n-gram table "
         "and MTP block are the defaults of gguf, ngram and mtp",
     )
@@ -219,7 +226,9 @@ def main(argv=None):
         "overlay; "
         "for DeepSeek-V4.1 text,engram (the default), text or engram, and dspark (its drafter, from "
         "--source dspark=DRAFTER.gguf or an STQ pack directory) and vision (its tower, from "
-        "--source vision=MMPROJ.gguf and --source bias_vl=BIAS_VL.safetensors) beside text, or "
+        "--source vision=MMPROJ.gguf and --source bias_vl=BIAS_VL.safetensors) beside text, "
+        "with --source edit=EDIT.safetensors an edit of the release's FP8 attn.wo_b and "
+        "ffn.shared_experts.w2 matrices in place of the GGUF's, or "
         "loop alone for a loop adapter overlay from --source loop=DIR (kforge's sushi export); "
         "for Inkling 2 vision, dspark and dflash2 (incoai's drafter, from --source dflash2=DIR) "
         "beside text; for Gemma 4 mtp, vision, dflash and dspark (DFlashDraftModel directories, "
@@ -293,8 +302,43 @@ def main(argv=None):
         raise ValueError("select the base source with --model")
     overrides = _pairs(args.resource, "resource")
     with ExitStack() as stack:
+        if args.model.is_dir() and is_dexter(args.model):
+            if set(paths) - {"moments"} or overrides or args.layers or args.proposal or \
+                    args.components:
+                raise ValueError("Dexter-1 converts whole from its release folder: --model FOLDER "
+                                 "--recipe dexter_bf16, or dexter_int8 with --source moments=FILE")
+            weights = args.model / "pretrained_model"
+            base = stack.enter_context(SafetensorsSource(weights / "model.safetensors"))
+            statistics = stack.enter_context(SafetensorsSource(
+                weights / "policy_preprocessor_step_5_normalizer_processor.safetensors"))
+            sources = {"base": base} | {name: stack.enter_context(SafetensorsSource(path))
+                                        for name, path in paths.items()}
+            model = build_dexter(args.model, base, statistics, sources.get("moments"))
+            recipe = Recipe(model)
+            _function(args.recipe)(model, recipe, sources)
+            if args.override:
+                _function(args.override)(model, recipe, sources)
+            report = convert(
+                model, recipe, args.out, name=args.name,
+                provenance={"converter": "ninfer-v3", "recipe": args.recipe,
+                            "sources": {"base": {"path": str(args.model)}} |
+                            {name: {"path": str(path)} for name, path in paths.items()}},
+                device=args.device, rows_per_chunk=args.rows_per_chunk,
+                max_file_bytes=args.max_file_bytes,
+                progress=lambda index, total, job: print(
+                    f"[{index+1}/{total}] {job.parameters[0]}"
+                    + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
+                    + f": {job.spec.format} {job.spec.shape}", flush=True))
+            print(describe(report), flush=True)
+            return
         base = stack.enter_context(SafetensorsSource(args.model))
         architectures = base.config.get("architectures") or [None]
+        adapter = None
+        if "lora" in paths:
+            if architectures[0] not in {*QWEN3_5_ARCHITECTURES, *QWEN4_EXP_ARCHITECTURES}:
+                raise ValueError("--source lora merges into a Qwen3.5-core, Qwen3.8-Flash-Next or "
+                                 "Qwen4 safetensors checkpoint")
+            base = adapter = stack.enter_context(LoraSource(base, paths.pop("lora")))
         if args.ngram_sha256 is not None and (architectures[0] not in QWEN4_EXP_ARCHITECTURES
                                               or not qwen4_has_ple(base.config)):
             raise ValueError("--ngram-sha256 requires Qwen3.8-Flash-Next or Qwen4 MoE with PLE")
@@ -328,8 +372,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         flash_next = architectures[0] in QWEN4_EXP_ARCHITECTURES
         gemma4 = architectures[0] in GEMMA4_ARCHITECTURES
@@ -362,8 +405,7 @@ def main(argv=None):
                     progress=lambda index, total, job: print(
                         f"[{index+1}/{total}] {job.parameters[0]}: {job.spec.format} "
                         f"{job.spec.shape}", flush=True))
-                print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} "
-                      f"files, {report['seconds']:.1f}s", flush=True)
+                print(describe(report), flush=True)
                 return
             if args.loop_passes or args.loop_cd_omega is not None or args.loop_cd_ref:
                 raise ValueError("--loop-passes, --loop-cd-omega and --loop-cd-ref set a "
@@ -372,7 +414,8 @@ def main(argv=None):
                     "text" in components and "gguf" not in paths) or (
                     ("dspark" in components) != ("dspark" in paths)) or (
                     ("vision" in components) != ("vision" in paths)) or (
-                    "bias_vl" in paths and "vision" not in paths):
+                    "bias_vl" in paths and "vision" not in paths) or (
+                    "edit" in paths and "text" not in components):
                 raise ValueError("DeepSeek-V4.1 converts its text component from --source "
                                  "gguf=SHARD1.gguf, its Engram table from --source "
                                  "engram=ENGRAM.gguf, with --components ...,dspark its "
@@ -380,7 +423,9 @@ def main(argv=None):
                                  "directory) and with "
                                  "--components ...,vision its vision tower from --source "
                                  "vision=MMPROJ.gguf, for an earlier-layout GGUF with "
-                                 "--source bias_vl=BIAS_VL.safetensors")
+                                 "--source bias_vl=BIAS_VL.safetensors, and an edit of the "
+                                 "text component's matrices from --source "
+                                 "edit=EDIT.safetensors")
             # A table alone reads the model's GGUF only for the Engram hash a profile is checked against.
             gguf = (stack.enter_context(GGUFShards(paths["gguf"]))
                     if "text" in components or "gguf" in paths else None)
@@ -395,9 +440,11 @@ def main(argv=None):
                       if "vision" in components else None)
             bias_vl = (stack.enter_context(SafetensorsSource(paths["bias_vl"]))
                        if "bias_vl" in paths else None)
+            edit = (stack.enter_context(SafetensorsSource(paths["edit"]))
+                    if "edit" in paths else None)
             model = build_deepseek_v41(base, gguf, components=components, dspark=dspark,
                                        vision=vision, bias_vl=bias_vl,
-                                       resource_overrides=overrides)
+                                       resource_overrides=overrides, edit=edit)
             recipe = Recipe(model)
             deepseek_sources = ({"base": base, "engram": engram}
                                 | ({"gguf": gguf} if gguf is not None else {})
@@ -408,7 +455,7 @@ def main(argv=None):
                 _function(args.override)(model, recipe, deepseek_sources)
             source_paths = {"base": {"path": str(args.model)},
                             "engram": {"path": str(paths["engram"])}}
-            for name in ("gguf", "dspark", "vision", "bias_vl"):
+            for name in ("gguf", "dspark", "vision", "bias_vl", "edit"):
                 if name in paths:
                     source_paths[name] = {"path": str(paths[name])}
             report = convert(
@@ -421,8 +468,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if architectures[0] in HY4_FLASH_ARCHITECTURES:
             components = tuple((args.components or "text,engram").split(","))
@@ -457,8 +503,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if architectures[0] in INKLING2_ARCHITECTURES:
             wanted = (args.components or "text").split(",")
@@ -501,8 +546,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if flint:
             if "gguf" not in paths or args.layers or (args.components or "text") != "text":
@@ -525,8 +569,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if gemma4:
             wanted = (args.components or "text").split(",")
@@ -569,8 +612,7 @@ def main(argv=None):
                     f"[{index+1}/{total}] {job.parameters[0]}"
                     + (f" (+{len(job.parameters)-1})" if len(job.parameters) > 1 else "")
                     + f": {job.spec.format} {job.spec.shape}", flush=True))
-            print(f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, "
-                  f"{report['seconds']:.1f}s", flush=True)
+            print(describe(report), flush=True)
             return
         if args.layers is not None and not flash_next:
             raise ValueError("--layers is implemented for Qwen3.8-Flash-Next and dense Qwen4")
@@ -617,7 +659,8 @@ def main(argv=None):
         if build_model is build_qwen4_exp and "gguf" in paths:
             # An expert-pruned release takes the model's config with its own expert count.
             base.config = with_gguf_expert_count(base.config, paths["gguf"])
-        if args.recipe in ("qwen3_8_flash_next_nvfp4", "qwen3_8_flash_next_nvfp4_hc8"):
+        if args.recipe in ("qwen3_8_flash_next_nvfp4", "qwen3_8_flash_next_nvfp4_hc8",
+                           "qwen3_8_flash_next_nvfp4_hc12"):
             if not flash_next or qwen4_is_dense(base.config):
                 raise ValueError(f"{args.recipe} converts a Qwen4 MoE checkpoint")
             from .qwen4_exp_nvfp4 import with_expert_scales
@@ -672,6 +715,9 @@ def main(argv=None):
             "recipe": args.recipe,
             "sources": sources.provenance(),
         }
+        if adapter is not None:
+            provenance["sources"]["lora"] = {"path": str(adapter.adapter_path),
+                                             "updated_tensors": len(adapter.updated)}
         if args.compat_bf16:
             provenance["compat_bf16"] = True
         if args.override:
@@ -690,11 +736,11 @@ def main(argv=None):
             rows_per_chunk=args.rows_per_chunk,
             max_file_bytes=args.max_file_bytes,
             progress=progress,
+            check=None if adapter is None else adapter.require_read,
         )
-        print(
-            f"wrote {args.out}: {report['objects']} objects, {len(report['files'])} files, {report['seconds']:.1f}s",
-            flush=True,
-        )
+        print(describe(report), flush=True)
+        if adapter is not None:
+            print(f"{len(adapter.updated)} tensors updated by the LoRA adapter", flush=True)
 
 
 if __name__ == "__main__":

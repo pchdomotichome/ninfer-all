@@ -813,7 +813,8 @@ public:
     void release_seal_window() noexcept;
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle sequence,
                                                   runtime::ExecutionTiming* failed_timing,
-                                                  std::uint32_t max_tokens = 0);
+                                                  std::uint32_t max_tokens      = 0,
+                                                  const PrefillProceed& proceed = {});
     // The sequence's share of a batched pass (advance_prefill_batch), or empty.
     [[nodiscard]] std::optional<PrefillBatchUnit>
     prefill_batch_unit(SequenceHandle sequence) const noexcept;
@@ -1082,6 +1083,7 @@ public:
     // Declared before `requests`, whose Vision sessions borrow both.
     std::optional<execution::VisionResidencyBroker> vision_broker;
     std::optional<execution::PinnedResultPool> vision_results;
+    VisionEmbeddings vision_embeddings;
     std::array<RequestControl, kMaximumConcurrency> requests;
     std::array<std::uint64_t, kMaximumConcurrency> lane_epochs{};
 
@@ -1633,7 +1635,7 @@ private:
     void release_materialization_staging(MaterializationTransaction& transaction) noexcept;
     [[nodiscard]] runtime::PrefillStepResult
     advance_prefill_raw(std::uint32_t lane, runtime::ExecutionTiming* failed_timing,
-                        std::uint32_t max_tokens = 0);
+                        std::uint32_t max_tokens, const PrefillProceed& proceed);
     [[nodiscard]] runtime::BatchedGeneratedRound
     decode_raw(std::span<const std::uint32_t> lanes, std::span<const runtime::RoundBudget> budgets,
                runtime::ExecutionTiming* failed_timing);
@@ -1931,7 +1933,8 @@ private:
                                     runtime::ExecutionTiming* failed_timing);
     [[nodiscard]] runtime::PrefillStepResult
     advance_prefill(SequenceState& sequence, RequestControl& request,
-                    runtime::ExecutionTiming* failed_timing, std::uint32_t max_tokens = 0);
+                    runtime::ExecutionTiming* failed_timing, std::uint32_t max_tokens,
+                    const PrefillProceed& proceed);
     // The lane's share of one pass shared with others: the rest of its prompt, or a branched
     // read's prompt part and the branches that fit after it.
     [[nodiscard]] std::optional<PrefillBatchUnit> prefill_batch_unit(std::uint32_t lane) const;

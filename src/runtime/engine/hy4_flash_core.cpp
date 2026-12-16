@@ -17,7 +17,6 @@
 #include "ninfer/ops/readout_logprobs.h"
 #include "ninfer/ops/sampling.h"
 #include "ninfer/ops/speculative_round.h"
-#include "ninfer/ops/target_logprobs.h"
 #include "runtime/contract/mtp_adaptive.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/grammar_masks.h"
@@ -33,8 +32,10 @@
 #include "runtime/engine/generation_budget.h"
 #include "runtime/engine/host_memory.h"
 #include "runtime/engine/pinned_block.h"
+#include "runtime/engine/score_window.h"
 #include "runtime/engine/cuda_graph_mode.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/weight_values.h"
 #include "text/structured_output.h"
 
 #include <cuda_bf16.h>
@@ -177,7 +178,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
         throw std::invalid_argument("--ngram-io-depth takes 1..1024 reads");
     }
     StartupPhaseScope inspect(options.startup_observer, StartupPhase::ArtifactInspect);
-    const artifact::Reader reader(options.artifact_path);
+    const artifact::Reader reader(options.artifact_path, {}, weight_values(options));
     const auto text_cfg =
         models::hy4_flash::parse_text_config(reader.directory().component("text").config);
     std::optional<models::hy4_flash::EngramTableSource> engram_src;
@@ -203,6 +204,7 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
                                         .experts_per_token = hybrid.experts_per_token,
                                         .experts           = options.expert_residency,
                                         .expert_host_bytes = options.hybrid_experts.host_bytes,
+                                        .expert_pinning = {hybrid.routing_profile, options.expert_cache_bytes},
                                         .load_engram       = !table.disabled,
                                         .engram_table      = table.path};
     if (options.tensor_parallel) {
@@ -256,16 +258,16 @@ ConstructedHy4Flash construct_hy4_flash(const EngineOptions& options, DeviceCont
     if (engram_src) {
         executor.engram_table  = engram_src->layout;
         executor.engram_format = engram_src->row_format;
-        executor.engram_read   = {.residency    = table.residency,
-                                  .io           = table.io,
-                                  .budget_bytes = table.ram_budget_bytes.value_or(
-                                      table.residency == NgramResidency::RamHot
-                                          ? std::uint64_t{4} << 30U
-                                          : 0),
-                                  .hot_rows     = std::move(hot_rows),
-                                  .lock         = table.lock,
-                                  .depth        = table.io_depth,
-                                  .dedupe       = table.dedupe};
+        executor.engram_read   = {
+              .residency    = table.residency,
+              .io           = table.io,
+              .budget_bytes = table.ram_budget_bytes.value_or(
+                table.residency == NgramResidency::RamHot ? std::uint64_t{4} << 30U : 0),
+              .hot_rows  = std::move(hot_rows),
+              .lock      = table.lock,
+              .depth     = table.io_depth,
+              .dedupe    = table.dedupe,
+              .zero_rows = options.memory_plan};
     }
     if (options.rope_yarn || options.rope_yarn_factor > 1.0F || options.rope_scaling_factor > 1.0F) {
         throw std::invalid_argument("Hy4-Flash takes no runtime rotation scaling");
@@ -2932,44 +2934,12 @@ struct Hy4FlashCore::Impl {
         // Hy4-Flash reads a sequence as it is: its prompts open with no <bos>.
         const std::vector<TokenId>& tokens = window;
         const std::uint32_t first_target   = window_target;
-        const std::uint32_t n = static_cast<std::uint32_t>(tokens.size());
-        const std::uint32_t chunk = std::min<std::uint32_t>(
-            executor.options().prefill_chunk, models::hy4_flash::Executor::kMaxLogitRows);
         executor.reset(0);
         slots[0].fed.clear();
         slots[0].anchor.clear();
-        std::vector<float> out;
-        out.reserve(n - first_target);
-        for (std::uint32_t at = 0; at + 1 < n; at += chunk) {
-            const std::uint32_t count = std::min(chunk, n - 1 - at);
-            // A chunk before the first target only extends the context.
-            executor.forward(0, std::span<const TokenId>(tokens).subspan(at, count),
-                             first_target > at + count ? 0U : count);
-            const std::uint32_t first_row = first_target > at + 1 ? first_target - at - 1 : 0;
-            if (first_row >= count) { continue; }
-            const std::uint32_t rows = count - first_row;
-            std::vector<std::int32_t> targets(rows);
-            for (std::uint32_t i = 0; i < rows; ++i) {
-                targets[i] = tokens[at + 1 + first_row + i];
-            }
-            const cudaStream_t stream = executor.head_stream();
-            CUDA_CHECK(cudaMemcpyAsync(score_targets.p, targets.data(), rows * 4,
-                                       cudaMemcpyHostToDevice, stream));
-            const Tensor all = executor.logits(count);
-            const Tensor logits(static_cast<__nv_bfloat16*>(all.data) +
-                                    std::size_t(first_row) * all.ne[0],
-                                DType::BF16, {all.ne[0], static_cast<std::int32_t>(rows)});
-            const Tensor target_ids(score_targets.p, DType::I32, {static_cast<std::int32_t>(rows)});
-            Tensor result(score_out.p, DType::FP32, {static_cast<std::int32_t>(rows)});
-            ops::target_logprobs(logits, target_ids, static_cast<std::int32_t>(domain), result,
-                                 stream);
-            std::vector<float> host(rows);
-            CUDA_CHECK(cudaMemcpyAsync(host.data(), score_out.p, rows * 4, cudaMemcpyDeviceToHost,
-                                       stream));
-            CUDA_CHECK(ninfer::wait_for_stream(stream));
-            instance.executor->check_experts();
-            out.insert(out.end(), host.begin(), host.end());
-        }
+        std::vector<float> out = score_window(executor, tokens, first_target,
+                                              static_cast<std::int32_t>(domain), score_targets,
+                                              score_out);
         save_expert_profile();
         return out;
     }
@@ -3093,6 +3063,11 @@ std::uint32_t Hy4FlashCore::erase_slot(std::uint32_t slot, const std::string& ex
     return impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv, [&] {
         return erase_slot_session(*impl_, slot, expected_digest);
     });
+}
+
+void Hy4FlashCore::clear_context_cache() {
+    impl_->session.tasks.run(impl_->queue_mutex, impl_->queue_cv,
+                             [&] { runtime::clear_context_cache(*impl_); });
 }
 
 std::vector<SlotState> Hy4FlashCore::slot_states() const {

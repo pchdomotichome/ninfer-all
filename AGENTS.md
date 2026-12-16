@@ -33,7 +33,7 @@ rule, its report names the rule and the reason.
 ## Product and architecture
 
 NInfer is a from-scratch C++/CUDA inference engine for maximum single-GPU performance, with an
-optional layer pipeline across several GPUs on Linux. It implements
+optional layer pipeline across several GPUs on Linux and Windows. It implements
 `Qwen3_5ForCausalLM` and `Qwen3_5MoeForCausalLM`; official Qwen3.6/3.8 artifacts and user recipes
 use the same architecture, binding and execution path.
 A dense artifact may carry a loop adapter (the `loop` component, `docs/looped-qwen.md`), or take one
@@ -131,6 +131,14 @@ context lookup, takes LoopCD-Hidden on its last pass as an option (`--loop-cd-om
 images with the release's vision tower (the `vision` component; resident or streamed from pinned
 memory), and has no rotation scaling, video or pipeline stages; several GPUs
 divide its routed experts (`--tensor-parallel`).
+Dexter-1 0.8B (`DexterPolicy`; `src/models/dexter`, `docs/dexter.md`) is Steelman Labs'
+vision-language-action model: one forward pass a step answers with cursor rows, and nothing is
+generated. It has an Engine route of its own (`ninfer::ActionEngine`, `include/ninfer/action.h`),
+which `ninfer-serve` offers through the release's WebSocket protocol and a synchronous
+`POST /v1/step`. Its towers' matrices are BF16 or INT8 with INT8 activations (an FP16 scale per 64
+weights, an FP32 one per 64 activations). A step reuses the image embeddings, keys, values and
+recurrent states of the part of its prefix that did not change, bit for bit. It runs on one GPU and
+takes no KV formats, drafting, text endpoints, pipeline stages or tensor parallelism.
 Flash-Next's dense and attention arithmetic runs on the GPU. Of a decode or verification call's
 routed experts that the device cache lacks, CPU threads may compute a share from the host copy
 while the GPU copies and runs the rest (hybrid execution, `--expert-dma-share`), including a share
@@ -145,7 +153,7 @@ This line builds for **`sm_86`** (the RTX 30 series; that build also runs the RT
 `sm_89`, `120a` (the RTX 50 series and RTX PRO 6000 Blackwell, CUDA 13.1 or newer except 13.2.0 and 13.2.1) and `sm_75`
 (Turing: the TITAN RTX and RTX 20 series, Turing forms of the sm_80 instructions and Turing shapes
 of the kernels past its 64 KiB of shared memory, `docs/maintainer/build-system.md`), with `sm_80`
-(A100 class: device profiles calibrated, not benchmarked), `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
+(A100 class), `sm_70` (Tesla V100, CUDA 12.x only, its own small-T,
 attention and prompt routes over emulated Ampere warp primitives) and `sm_60`/`sm_61` (Pascal: GTX 10 series, TITAN X/Xp, Quadro P-series, Tesla P40/P100; CUDA 12.x only, <=48 KiB FP32 SIMT small-T linear, causal attention and GGUF FlashAttention routes; `sm_61` measured on GTX 1080 Ti and 2x Tesla P40, `sm_60` compile-verified). The Docker pipeline packages
 the native Debian 13 archives as `cuda12.9` (`60;61;70;75;80;86;89`) and `cuda13.4`
 (`75;80;86;89;120a`), with all targets in each shared backend. Portable native packages also combine both CUDA backends
@@ -164,7 +172,7 @@ Generation uses one resident model on one GPU, or split into pipeline stages ove
 (`--devices`; each stage owns whole layers with their KV and state, and the head,
 round state and sampling stay on the first device; design in
 `docs/maintainer/pipeline-stages.md`). It runs startup-fixed concurrency of one to 64
-requests (speculative rounds of at most eight), bounded FIFO ingress (whose one-token reads trade
+requests (up to eight for block drafters), bounded FIFO ingress (whose one-token reads trade
 places by remaining work), no active-request preemption, and one compact decode batch per round.
 Tensor parallelism (`--tensor-parallel`) divides the GDN heads, the attention's KV heads with their
 cache and the dense FFN rows or routed experts of a Qwen3.5-core model over the devices
@@ -218,8 +226,13 @@ Keep stable requirements in their existing active reference. Temporary plans are
 active work; remove them when completed or abandoned. Maintain one current authority rather than
 parallel `final`, `v2`, or `new-design` documents.
 
-Documentation rules, including README's What's New, are in
-[CONTRIBUTING.md](CONTRIBUTING.md#documentation-describes-the-current-state).
+Follow the [documentation rules](CONTRIBUTING.md#documentation-describes-the-current-state).
+Write all documentation, site labels and diagrams in English. Link readers to the published guides.
+Update [the catalog](docs/models.md) for new models and [navigation](site/.vitepress/navigation.mjs) for new pages.
+Keep full news in [CHANGELOG](./CHANGELOG) and ten dates in the README. Use **NInfer-all** on slides.
+Before each commit, run `python3.11 docs/assets/render.py` from the repository root.
+Include the generated SVG changes with their inputs.
+For site or navigation changes, run the [VitePress build](CONTRIBUTING.md#documentation-describes-the-current-state).
 
 ## Verification and completion
 

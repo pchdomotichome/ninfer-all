@@ -2311,7 +2311,8 @@ struct Executor::Impl {
 
     // The soft tokens of a chunk's media into its FP32 embeddings h, item by item; the device
     // tower encodes as many of an item's units at once as its capacity holds.
-    void place_media(std::span<const ChunkMedia> media, float* h) {
+    void place_media(std::span<const ChunkMedia> media, float* h,
+                     runtime::VisionEmbeddingCache* cache) {
         const VisionConfig& vc = *model.vision_config();
         const int pooling      = int(vc.pooling_kernel_size);
         std::size_t unit_row   = 0; // this item's first entry of d_unit_rows
@@ -2356,6 +2357,18 @@ struct Executor::Impl {
                 auto* soft = static_cast<__nv_bfloat16*>(
                     workspace->alloc_bytes(std::size_t(n) * tokens * hidden * 2).data);
                 vision->encode(patches, n, item.grid_w, item.grid_h, soft, *workspace, stream);
+                const std::size_t each = std::size_t(tokens) * hidden;
+                for (int k = 0; cache != nullptr && k < n; ++k) {
+                    if (std::size_t(u + k) >= item.keys.size() ||
+                        item.keys[u + k].elements() != each) {
+                        continue;
+                    }
+                    cache->capture(item.keys[u + k], [&](std::span<std::uint16_t> unit) {
+                        CUDA_CHECK(cudaMemcpyAsync(unit.data(), soft + k * each, unit.size_bytes(),
+                                                   cudaMemcpyDeviceToHost, stream));
+                        CUDA_CHECK(ninfer::wait_for_stream(stream));
+                    });
+                }
                 vision_kernels::scatter_rows(soft, n * tokens, tokens, hidden, rows + u, h,
                                              stream);
             }
@@ -2380,7 +2393,8 @@ struct Executor::Impl {
 
     void forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                  std::uint32_t logit_rows, std::span<const ChunkMedia> media = {},
-                 std::span<const std::uint32_t> branches = {}, std::uint32_t state_at = 0) {
+                 std::span<const std::uint32_t> branches = {}, std::uint32_t state_at = 0,
+                 runtime::VisionEmbeddingCache* media_cache = nullptr) {
         const int t = int(tokens.size());
         if (std::uint32_t(t) > options.prefill_chunk && media.empty() && branches.empty()) {
             forward_span(sequence, tokens, logit_rows);
@@ -2406,7 +2420,7 @@ struct Executor::Impl {
                                                 .t          = t,
                                                 .logit_rows = int(logit_rows),
                                                 .state_at   = state_at}};
-        pass(pieces, tokens, media, branches);
+        pass(pieces, tokens, media, branches, media_cache);
     }
 
     void forward_pieces(std::span<const PromptPiece> in) {
@@ -2446,8 +2460,9 @@ struct Executor::Impl {
     // arithmetic is pass()'s for that chunk alone, so a span computes the bits its chunks would one
     // after another; the logit rows are the last chunk's.
     void forward_span(std::uint32_t sequence, std::span<const std::int32_t> tokens,
-                      std::uint32_t logit_rows) {
-        const int n = int(tokens.size()), c = int(options.prefill_chunk);
+                      std::uint32_t logit_rows, const ScoreRows& score = {}) {
+        const int n = int(tokens.size());
+        const int c = int(score.chunk(options.prefill_chunk, kMaxLogitRows));
         const int last_t = n - (n - 1) / c * c;
         if (sequence >= options.sequences || std::uint32_t(n) > span_tokens ||
             logit_rows > std::min<std::uint32_t>(std::uint32_t(last_t), kMaxLogitRows)) {
@@ -2464,6 +2479,10 @@ struct Executor::Impl {
             if (!borrowed.p) {
                 // The cache cannot lend the span's rows now: its chunks one after another, which
                 // compute the same bits.
+                if (score.take != nullptr) {
+                    score_chunks(sequence, tokens, score);
+                    return;
+                }
                 for (int row = 0; row < n; row += c) {
                     const int t = std::min(c, n - row);
                     forward(sequence, tokens.subspan(std::size_t(row), std::size_t(t)),
@@ -2527,7 +2546,8 @@ struct Executor::Impl {
                 (void)run_block(li, std::span<const PassPiece>(&piece, 1), t,
                                 h + std::size_t(row) * hidden, x, q8 ? tail_q : none, q8,
                                 mask_ring, mask_full, windows, t, d_pos + row,
-                                piece.logit_rows == 0, false, false, t);
+                                piece.logit_rows == 0 && !score.before(std::size_t(row + t)),
+                                false, false, t);
             }
         }
         if (drafting()) {
@@ -2546,10 +2566,50 @@ struct Executor::Impl {
                 head_logits(rows + std::int64_t(n - int(logit_rows)) * hidden, int(logit_rows), 0);
             }
         }
+        for (int row = 0; row < n; row += c) {
+            const int t = std::min(c, n - row);
+            if (!score.before(std::size_t(row + t))) { continue; }
+            if (t <= gguf::kMaxVectorColumns) {
+                head_logits_q8(tail_q, t, t);
+            } else {
+                head_logits(rows + std::int64_t(row) * hidden, t, 0);
+            }
+            score.hand(std::size_t(row), row_logits(std::size_t(t)));
+        }
         give_back(borrowed);
         positions[sequence]  = start + std::uint32_t(n);
         ring_floor[sequence] = start + std::uint32_t(n);
         hold_base[sequence]  = kNoHold;
+    }
+
+    // Executor::score.
+    void score(std::uint32_t sequence, std::span<const std::int32_t> tokens, std::size_t first_row,
+               const LogitRows& take) {
+        const ScoreRows rows{.take = &take, .first = first_row};
+        const std::size_t step = span_tokens != 0 ? span_tokens : tokens.size();
+        for (std::size_t at = 0; at < tokens.size(); at += step) {
+            const auto part = tokens.subspan(at, std::min(step, tokens.size() - at));
+            if (span_tokens != 0) {
+                forward_span(sequence, part, 0, rows.from(at));
+            } else {
+                score_chunks(sequence, part, rows.from(at));
+            }
+        }
+    }
+
+    // score() in chunks of one head call's rows.
+    void score_chunks(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                      const ScoreRows& rows) {
+        models::score_chunks(tokens, std::min(options.prefill_chunk, kMaxLogitRows), rows,
+                             [&](std::span<const std::int32_t> part, std::uint32_t logit_rows) {
+                                 forward(sequence, part, logit_rows);
+                                 return row_logits(part.size());
+                             });
+    }
+
+    // The first `rows` logit rows.
+    [[nodiscard]] Tensor row_logits(std::size_t rows) const {
+        return Tensor(logits_bf16.p, DType::BF16, {vocab, static_cast<std::int32_t>(rows)});
     }
 
     // Block `li` of a prompt pass over the rows of `pieces` (t in all, at h and x, or xq when q8),
@@ -2778,7 +2838,8 @@ struct Executor::Impl {
     // the products, norms, routers and experts run over all its rows at once, the keys, values and
     // attention of each piece over its own sequence. Media and branches come with one piece.
     void pass(std::vector<PassPiece>& pieces, std::span<const std::int32_t> tokens,
-              std::span<const ChunkMedia> media, std::span<const std::uint32_t> branches) {
+              std::span<const ChunkMedia> media, std::span<const std::uint32_t> branches,
+              runtime::VisionEmbeddingCache* media_cache = nullptr) {
         const int t          = int(tokens.size());
         const bool branching = !branches.empty();
         const bool several   = pieces.size() > 1;
@@ -2848,7 +2909,7 @@ struct Executor::Impl {
         media_timed = !media.empty();
         if (media_timed) {
             CUDA_CHECK(cudaEventRecord(media_begin, stream));
-            place_media(media, h);
+            place_media(media, h, media_cache);
             CUDA_CHECK(cudaEventRecord(media_end, stream));
         }
         // Masks: each piece's sliding ring (its rows of mask_ring) and full-attention prefix (its
@@ -4011,8 +4072,8 @@ std::string Executor::expert_cpu_description() const {
 
 void Executor::forward(std::uint32_t sequence, std::span<const std::int32_t> tokens,
                        std::uint32_t logit_rows, std::span<const ChunkMedia> media,
-                       std::uint32_t state_at) {
-    impl_->forward(sequence, tokens, logit_rows, media, {}, state_at);
+                       std::uint32_t state_at, runtime::VisionEmbeddingCache* media_cache) {
+    impl_->forward(sequence, tokens, logit_rows, media, {}, state_at, media_cache);
 }
 
 void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int32_t> tokens,
@@ -4023,6 +4084,12 @@ void Executor::forward_branches(std::uint32_t sequence, std::span<const std::int
 void Executor::forward_pieces(std::span<const PromptPiece> pieces) { impl_->forward_pieces(pieces); }
 
 bool Executor::shares_prompt_passes() const noexcept { return !impl_->spine; }
+
+void Executor::score(std::uint32_t sequence, std::span<const std::int32_t> tokens,
+                     std::size_t first_row, const LogitRows& take) {
+    impl_->score(sequence, tokens, first_row, take);
+}
+
 std::uint32_t Executor::prompt_step() const noexcept {
     return impl_->span_tokens != 0 ? impl_->span_tokens : impl_->options.prefill_chunk;
 }
