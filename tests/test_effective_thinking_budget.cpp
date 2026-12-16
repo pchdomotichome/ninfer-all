@@ -6,6 +6,9 @@
 
 namespace {
 
+// A lambda's default argument cannot name a local variable; this one is at file scope.
+constexpr std::uint32_t kAnswerReserve = 512;
+
 using ninfer::runtime::EffectiveThinkingBudget;
 using ninfer::runtime::effective_thinking_budget;
 
@@ -235,7 +238,7 @@ int test_answer_reserve() {
     using ninfer::runtime::reserved_thinking_budget;
     int failures                    = 0;
     constexpr std::uint32_t control = 27;
-    constexpr std::uint32_t kAnswer = 512;
+    constexpr std::uint32_t kAnswer = kAnswerReserve;
     const auto reserved             = [](std::uint32_t capacity) {
         return reserved_thinking_budget(kAnswer, capacity, control);
     };
@@ -255,7 +258,7 @@ int test_answer_reserve() {
                           options.early_close_available,
                       "the reserve did not cap a request without a budget");
     const auto budgeted = [](std::uint32_t budget, std::uint32_t capacity,
-                             std::uint32_t reserve = kAnswer) {
+                             std::uint32_t reserve = kAnswerReserve) {
         ThinkingControlOptions value{.budget = budget, .answer_reserve = reserve};
         apply_effective_thinking_budget(value, capacity, control);
         return value.budget == budget && value.early_close_available ? value.effective_budget
