@@ -119,7 +119,6 @@ struct Options {
     // FP8 A8 on sm_89 cards where the shape is registered; the same flag the CLI exposes. Without
     // it an sm_89 load demotes every stored A8 permission to its A16 route.
     bool ada_fp8                        = false;
-    ninfer::AdaFp8Fallback ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
     ninfer::product::LogLevel log_level = ninfer::product::LogLevel::Info;
 };
 
@@ -148,9 +147,9 @@ std::string usage_text() {
            "       [--loop-adapter PATH] [--loop-passes N] [--loop-cd-omega X|auto]\n"
            "       [--loop-cd-ref prev|first] [--loop-cd-mode hidden|logits|adaptive]\n"
            "                                    (LoopCD scores every token)\n"
-           "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8] "
-           "[--output "
-           "<directory>]\n"
+           "       [--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|"
+           "sk4v4|sk4v2|sk2v2|mxfp8]\n"
+           "       [--output <directory>]\n"
            "       [--lm-head-q4|--lm-head-q6] [--embedding-q4|--embedding-q6] [--mtp-experts-q4] "
            "[--gdn-state-fp16]\n"
            "       [--embedding-residency device|host]\n"
@@ -168,10 +167,6 @@ std::string usage_text() {
            "        is the NINFER_LINEAR_ROUTES env, legacy=own MMQ, unified=grouped mainloop)\n"
            "       [--ada-fp8]         (FP8 A8 routes on sm_89 cards where the shape is\n"
            "        registered; a build without the sm_89 A8 unit refuses the flag)\n"
-            "       [--ada-fp8-fallback int8|a16]\n"
-            "        (Qwen4Exp FP8 expert fallback when the FP8 A8 route is not live: a16\n"
-            "        (default) runs the A16 expert route on the stored E4M3 codes exactly;\n"
-            "        int8 re-quantizes to Q8 group-32)\n"
            "       (--prefill-cublas scores through the cuBLAS prefill route, which is how its\n"
            "        perplexity cost is measured; the projections flag keeps the attention and GDN\n"
            "        input projections off it)\n"
@@ -240,15 +235,6 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                                                    [&](bool on) { out.nvfp4_w4a8_int = on; })) {
         } else if (ninfer::product::switch_option(option, "ada-fp8",
                                                    [&](bool on) { out.ada_fp8 = on; })) {
-        } else if (option == "--ada-fp8-fallback") {
-            const std::string_view mode = value("--ada-fp8-fallback");
-            if (mode == "int8") {
-                out.ada_fp8_fallback = ninfer::AdaFp8Fallback::Int8;
-            } else if (mode == "a16") {
-                out.ada_fp8_fallback = ninfer::AdaFp8Fallback::A16;
-            } else {
-                throw std::invalid_argument("--ada-fp8-fallback must be int8 or a16");
-            }
         } else if (option == "--kv-dtype") {
             const std::string_view dtype = value("--kv-dtype");
             out.kv_explicit              = true;
@@ -274,12 +260,19 @@ Options parse_arguments(const std::vector<std::string>& arguments,
                 out.kv = ninfer::KvCacheStorage::Fp8KeyNvfp4Value;
             } else if (dtype == "bf16p") {
                 out.kv = ninfer::KvCacheStorage::Bf16Packed;
+            } else if (dtype == "sk4v4") {
+                out.kv = ninfer::KvCacheStorage::SealedK4V4;
+            } else if (dtype == "sk4v2") {
+                out.kv = ninfer::KvCacheStorage::SealedK4V2;
+            } else if (dtype == "sk2v2") {
+                out.kv = ninfer::KvCacheStorage::SealedK2V2;
             } else if (dtype == "mxfp8") {
                 out.kv = ninfer::KvCacheStorage::Mxfp8;
             } else {
-                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, fp8, rk8v4, rk4v4, "
-                            "rk4v4-e8, "
-                            "rk2v4-e8, nvfp4, k8v4, bf16p or mxfp8 (Inkling 2)");
+                usage_error("--kv-dtype must be bf16, fp16 (Flash-Next, Gemma 4, Flint), int8, "
+                            "fp8, rk8v4, rk4v4, "
+                            "rk4v4-e8, rk2v4-e8, nvfp4, k8v4, bf16p, sk4v4, sk4v2, sk2v2 or mxfp8 "
+                            "(Inkling 2)");
             }
         } else if (option == "--output") {
             out.output = std::filesystem::path(value("--output"));
@@ -453,6 +446,12 @@ std::string kv_name(ninfer::KvCacheStorage value) {
         return "k8v4";
     case ninfer::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case ninfer::KvCacheStorage::SealedK4V4:
+        return "sk4v4";
+    case ninfer::KvCacheStorage::SealedK4V2:
+        return "sk4v2";
+    case ninfer::KvCacheStorage::SealedK2V2:
+        return "sk2v2";
     case ninfer::KvCacheStorage::Mxfp8:
         return "mxfp8";
     }
@@ -574,7 +573,6 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.fast_prefill_kernel        = options.fast_prefill_kernel;
     engine_options.nvfp4_w4a8_int             = options.nvfp4_w4a8_int;
     engine_options.ada_fp8                    = options.ada_fp8;
-    engine_options.ada_fp8_fallback           = options.ada_fp8_fallback;
     engine_options.startup_observer = startup_log.observer();
     engine_options.diagnostic_observer        = ninfer::product::engine_diagnostic_observer(logger);
     ninfer::Engine engine(std::move(engine_options));

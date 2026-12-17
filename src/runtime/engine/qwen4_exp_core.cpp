@@ -76,7 +76,7 @@ constexpr std::uint32_t kPeerSpanChunks = 2;
 
 using Clock = std::chrono::steady_clock;
 
-// Device memory the automatic expert cache leaves free when it takes the rest after startup, for
+// Device memory the expert cache aims to leave free when it takes the rest after startup, for
 // what requests still allocate: kernels the warm-up did not reach and library workspaces.
 constexpr std::uint64_t kGrowthMargin = 384ULL << 20;
 
@@ -115,7 +115,8 @@ std::uint64_t context_bytes(const models::qwen4_exp::TextConfig& text, const Eng
     }
     const auto layout = paged_kv_storage_layout(options.kv_cache, static_cast<int>(text.head_dim));
     const std::uint32_t resident = models::qwen4_exp::resident_positions(
-        options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
+        options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
+        options.kv_cache);
     const std::uint64_t positions =
         resident != 0 ? std::min(resident, options.max_context) : options.max_context;
     const std::uint64_t keys = std::uint64_t(text.indexer_head_dim) * sizeof(float) *
@@ -430,6 +431,17 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.ranks        = device.size();
     load.stage_layers = options.stage_layers;
     load.experts      = options.expert_residency;
+    // A3B with part of its banks in files and an explicit all-GPU split decodes
+    // faster from shared slots. Keep per-layer staging for CPU products, explicit
+    // profiles and buffer policies. A small explicit cap may not hold a stream call.
+    const auto& experts = options.hybrid_experts;
+    load.stream_partial =
+        load.experts == ExpertResidency::Host && text.hidden_size == 2048 &&
+        text.num_experts == 256 && device.size() == 1 && options.max_concurrency == 1 &&
+        experts.dma_share == 1.0F && !options.expert_cache_bytes && !experts.mapped_misses &&
+        !experts.prefill_buffers && !experts.tail_skip_rank && !experts.route_bias &&
+        experts.routing_profile.empty() && experts.record_profile.empty() &&
+        options.cuda_graph_mode != CudaGraphMode::On;
     load.expert_host_bytes = options.hybrid_experts.host_bytes;
     load.expert_pinning    = {options.hybrid_experts.routing_profile, options.expert_cache_bytes};
     load.host_embedding    = options.embedding_residency == EmbeddingResidency::Host;
@@ -441,7 +453,6 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     load.dflash2      = dflash2;
     load.loop_depth   = options.loop_depth;
     load.ada_fp8      = options.ada_fp8;
-    load.ada_fp8_fallback = options.ada_fp8_fallback;
     if (dmtp) { load.dmtp = speculative.draft_model; }
     if (dspine) { load.dspine = speculative.draft_model; }
     // Tensor parallelism: every layer's mixer heads, routed experts and shared expert (dense Qwen4:
@@ -553,8 +564,10 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
     // only where every position's KV would crowd the device (on an RTX 3090, A3B's 262,144
     // positions with the MTP block, which keeping them resident does not fit).
     executor.kv_resident = models::qwen4_exp::resident_positions(
-        options.kv_resident_positions, options.tensor_parallel, options.expert_residency);
-    executor.kv_resident_when_short = !options.tensor_parallel &&
+        options.kv_resident_positions, options.tensor_parallel, options.expert_residency,
+        options.kv_cache);
+    executor.kv_resident_when_short =
+        !options.tensor_parallel && !kv_storage_sealed(options.kv_cache) &&
         !options.kv_resident_positions && options.expert_residency == ExpertResidency::Device;
     executor.fit_prefill_chunk = options.prefill_chunk == 0;
     executor.tensor_parallel_transport       = options.tensor_parallel_transport;
@@ -617,19 +630,6 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         }
     };
     build_executor();
-    // A cache size the device cannot hold is the automatic one, which takes what startup leaves and
-    // borrows the prompts' buffers between them; cut to what is free now, it would do neither.
-    if (instance->executor->expert_cache_cut()) {
-        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                           "%s: --expert-cache-mib %llu does not fit the device; the cache takes "
-                           "the memory that is free (auto)",
-                           family.c_str(),
-                           static_cast<unsigned long long>(executor.expert_cache_bytes >> 20U));
-        instance->executor.reset();
-        device.synchronize();
-        executor.expert_cache_bytes = models::qwen4_exp::ExecutorOptions::kAutoExpertCache;
-        build_executor();
-    }
     // Tensor parallelism takes chunks of kTensorPrefillChunk when every device keeps room for them:
     // a chunk's buffers grow at most in proportion to it, so by at most the narrower chunk's
     // workspace, beside the margin requests still allocate.
@@ -770,12 +770,7 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
             instance->holds.resize(executor.sequences);
             for (auto& hold : instance->holds) { instance->executor->size_snapshot(hold); }
         }
-        // With --expert-cache-mib auto, what startup left free beyond a margin becomes expert
-        // slots; an explicit size is the cache's size.
-        if (executor.expert_cache_bytes ==
-            models::qwen4_exp::ExecutorOptions::kAutoExpertCache) {
-            instance->executor->grow_expert_cache(kGrowthMargin);
-        }
+        instance->executor->grow_expert_cache(kGrowthMargin);
         instance->executor->add_history_span(kHistorySpanMargin);
         warm.complete();
     }
@@ -805,6 +800,8 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
                        " MiB) and the artifact's files (" +
                        std::to_string(stored.files_bytes >> 20) + " MiB)" +
                        pinned_block_end_note(stored);
+        expert_place += model->options().experts == ExpertResidency::Disk ? ", shared stream slots"
+                                                                          : ", per-layer cache";
     }
     const std::string mlp_place = text.dense() ? "dense MLP" : "experts in " + expert_place;
     // A prompt span (layer-major chunks): its tokens and planes, in the workspace.
@@ -843,9 +840,24 @@ ConstructedQwen4Exp construct_qwen4_exp(EngineOptions& options, DeviceContext& d
         double(instance->executor->graph_bytes()) / 1048576.0);
     if (const std::uint64_t growing = instance->executor->memory().growing_bytes; growing != 0) {
         publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
-                           "%s: the expert cache holds the %.0f MiB of context memory that no "
-                           "request has reached and gives them back as requests grow",
+                           "%s: released %.0f MiB of unused context memory until requests grow",
                            family.c_str(), double(growing) / 1048576.0);
+    }
+    const auto& ranks = instance->executor->memory().ranks;
+    for (std::size_t r = 0; r < ranks.size(); ++r) {
+        const auto& rank = ranks[r];
+        if (!rank.cache_planned) { continue; }
+        const auto limit = options.expert_cache_bytes
+                               ? std::to_string(*options.expert_cache_bytes >> 20) + " MiB total"
+                               : "auto";
+        publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
+                           "%s: rank %zu expert cache %.1f MiB (limit %s, elastic %.1f MiB, "
+                           "workspace loans %.1f MiB), %.1f MiB free (%s), target %.0f MiB",
+                           family.c_str(), r, double(rank.expert_cache_bytes) / 1048576.0,
+                           limit.c_str(), double(rank.elastic_bytes) / 1048576.0,
+                           double(rank.lent_bytes) / 1048576.0, double(rank.free_bytes) / 1048576.0,
+                           rank.local_budget ? "CUDA and WDDM" : "CUDA",
+                           double(kGrowthMargin) / 1048576.0);
     }
     if (model->vision_overlay()) {
         publish_diagnostic(
@@ -1733,12 +1745,19 @@ struct Qwen4ExpCore::Impl {
         publish_slot_states(*this);
         const NgramTableStats ngram = instance.executor->ngram_stats();
         const auto cache            = instance.executor->expert_cache_stats();
-        const ExpertResidencyStats experts{.routes            = cache.routes,
-                                           .hits              = cache.hits,
-                                           .cpu_routes        = cache.cpu_routes,
-                                           .admitted          = cache.admitted,
-                                           .transferred_bytes = cache.copied_bytes,
-                                           .slots             = cache.slots};
+        const ExpertResidencyStats experts{.routes               = cache.routes,
+                                           .hits                 = cache.hits,
+                                           .cpu_routes           = cache.cpu_routes,
+                                           .admitted             = cache.admitted,
+                                           .transferred_bytes    = cache.copied_bytes,
+                                           .slots                = cache.slots,
+                                           .miss_requests        = cache.miss_requests,
+                                           .miss_service_ns      = cache.miss_service_ns,
+                                           .miss_read_bytes      = cache.miss_read_bytes,
+                                           .miss_read_ns         = cache.miss_read_ns,
+                                           .cache_read_bytes     = cache.cache_read_bytes,
+                                           .cache_grown_bytes    = cache.cache_grown_bytes,
+                                           .cache_released_bytes = cache.cache_released_bytes};
         std::uint32_t running = 0, prefilling = 0, decoding = 0;
         for (const Slot& slot : slots) {
             if (!slot.request) { continue; }

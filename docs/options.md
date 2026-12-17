@@ -120,7 +120,7 @@ With `--tensor-parallel` on a Qwen3.5-core model, how attention divides: `heads`
 
 `--expert-placement contiguous|hot` · **Default** `contiguous`
 
-With `--tensor-parallel` over Gemma 4, Flint or Inkling 2 device experts, which routed experts each device holds: `contiguous` a run of consecutive experts per device, the same for every layer; `hot` each layer's most routed experts on the first device, the next most routed on the next, by the `--expert-profile` counts or the family's built-in profile. Each device holds as many experts either way (`--tensor-split`), and the results do not change; `hot` decodes faster where the split gives the first device a small share and slower at an even split ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
+With `--tensor-parallel` over Gemma 4, Flint or Inkling 2 device experts, which routed experts each device holds: `contiguous` a run of consecutive experts per device, the same for every layer; `hot` each layer's most routed experts on the first device, the next most routed on the next, by the `--expert-profile` counts, embedded v4 counts or the family's built-in profile. Each device holds as many experts either way (`--tensor-split`), and the results do not change; `hot` decodes faster where the split gives the first device a small share and slower at an even split ([measurements](https://iamwavecut.github.io/ninfer-all/docs/maintainer/tensor-parallelism.html#expert-parallelism-of-the-other-moe-families)).
 
 #### `--tensor-parallel-transport`
 
@@ -170,13 +170,13 @@ Qwen3.5 family and Qwen3.8-Flash-Next's family (one device or pipeline stages, n
 
 `--expert-cache-mib N|auto` · **Default** `auto` (what is free after startup)
 
-With host or disk experts, device memory for the most used experts; native Qwen, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 allow `0` and then keep only their layer banks, and Flash-Next disk mode needs a cache. A size that does not fit the device is `auto` for Flash-Next and Qwen4-35B-A3B. With automatic KV, native Qwen gives the cache priority over KV beyond one request's context. With `auto` and GGUF host or disk experts, Flash-Next and Qwen4-35B-A3B also keep experts in [context memory that no conversation has reached](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#experts-in-unused-context-memory).
+With host or disk experts, device memory for the most used experts; native Qwen, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 allow `0` and then keep only their layer banks, and Flash-Next disk mode needs a cache. For Flash-Next, Qwen4-35B-A3B and Edge0 GGUF experts, `N` caps the sum of all device cache slots, including borrowed memory. The cache may use less. Disk slots must hold the widest layer call. With automatic KV, native Qwen gives the cache priority over KV beyond one request's context. With GGUF host or disk experts, Flash-Next and Qwen4-35B-A3B also keep experts in [context memory that no conversation has reached](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#experts-in-unused-context-memory).
 
 #### `--expert-host-mib`
 
 `--expert-host-mib N` · **Default** as many as fit
 
-Host experts: pin at most `N` MiB of them; the rest are read from the artifact's files, with the same results. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) chooses the pinned ones where the family has one (`--expert-profile` or the built-in counts); without it they are the first in the artifact's order. By default the pinned block holds as many as fit the host's available memory and, on Windows and WSL2, what every GPU's shared memory segment can still lock (WDDM's budget, about half of Windows' memory however much WSL2 is given) less 4 GiB for what startup pins later. `N` replaces that segment estimate: the block then ends at `N` MiB, the available memory or the first part the host refuses, and a block that takes the whole segment can make a later startup pin fail. A part the host refuses ends the block and gives up to 4 GiB of the parts before it back for what startup pins later; the startup line names what ended it. Needs `--expert-residency host`.
+Host experts: pin at most `N` MiB of them; the rest are read from the artifact's files, with the same results. The [expert profile](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) chooses the pinned ones where the family has one (`--expert-profile`, embedded v4 counts or the built-in counts); without it they are the first in the artifact's order. By default the pinned block holds as many as fit the host's available memory and, on Windows and WSL2, what every GPU's shared memory segment can still lock (WDDM's budget, about half of Windows' memory however much WSL2 is given) less 4 GiB for what startup pins later. `N` replaces that segment estimate: the block then ends at `N` MiB, the available memory or the first part the host refuses, and a block that takes the whole segment can make a later startup pin fail. A part the host refuses ends the block and gives up to 4 GiB of the parts before it back for what startup pins later; the startup line names what ended it. Needs `--expert-residency host`.
 
 #### `--expert-misses`
 
@@ -189,6 +189,8 @@ Qwen3.8-Flash-Next only, GGUF host experts: copy each missing expert to the devi
 `--expert-dma-share F|auto` · **Default** `auto`
 
 Flash-Next, Qwen4-35B-A3B and Edge0 compute all disk experts on the GPU. For their host experts and other families' host or disk experts, this sets the GPU's share of cache misses, `0..1`; the CPU computes the rest (GGUF and Qwen3.5/3.6 MoE experts: the GPU's results bit for bit); `auto` splits each such call by the copy and CPU times measured on earlier calls and copies every miss of Flash-Next native experts. Flash-Next host experts' calls of 9 to 64 tokens give the CPU only missing experts with at most eight pairs, Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 decode and verification calls of 9 to 64 tokens only when their experts take the vector kernels ([GGUF products](https://iamwavecut.github.io/ninfer-all/docs/gguf.html#products)); wider Flash-Next calls, other Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 calls of more than eight tokens, and Qwen3.5/3.6 prompt calls at or past the codec's prefill frontier and calls of more than 64 tokens always use the GPU ([the CPU share](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-cpu-share)); DeepSeek-V4.1's `auto` copies every miss of disk experts ([its CPU share](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#the-cpu-share)).
+
+For partially pinned Qwen4-35B-A3B GGUF, an explicit `1` with automatic cache size can select [shared stream slots](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#host-experts-that-do-not-all-fit) for single-request decode. Long prompts can run more slowly.
 
 #### `--iq1m-experts`
 
@@ -212,13 +214,13 @@ Host or disk experts: `0..1` added to the routing score of each expert the GPU h
 
 `--expert-prefill-buffers 1|2` · **Default** `2` with the automatic expert cache, else `1`
 
-Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncached experts are copied into; `2` copies the next layer's while the current layer's experts run, when half the free memory holds both. With the automatic cache the buffers hold expert cache slots between prompts ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)).
+Qwen3.8-Flash-Next only, GGUF host experts: device buffers a long prompt's uncached experts are copied into; `2` copies the next layer's while the current layer's experts run, when half the free memory holds both. Within the cache limit the buffers can hold expert cache slots between prompts ([the expert cache](https://iamwavecut.github.io/ninfer-all/docs/flash-experts.html#the-expert-cache)).
 
 #### `--expert-cpu-threads`
 
 `--expert-cpu-threads N` · **Default** one per physical core of the process's affinity mask, under a container's CPU quota as many cores as the quota's share of the mask's CPUs covers, and one usable CPU in eight stays free. A 16-core/32-thread desktop gives 16 threads, a 30-CPU quota on such cores 15, a 24-core processor without hyper-threading 21
 
-Host or disk experts with a CPU share: `1..256` CPU threads, the calling one included, pinned one to a physical core.
+Host or disk experts with a CPU share: `1..256` CPU threads including the caller. On Windows the pool uses at most one thread per physical core in the allowed affinity mask of the calling group, even with an explicit count.
 
 #### `--expert-cache-adaptive`
 
@@ -228,7 +230,7 @@ Qwen3.8-Flash-Next only: replace cold cached experts between calls; changes the 
 
 #### `--expert-profile`
 
-`--expert-profile PATH` · **Default** the model family's built-in profile, where the build has one
+`--expert-profile PATH` · **Default** embedded v4 counts, then the family profile if available
 
 Host or disk experts: fill the expert cache from counts recorded for the same artifact and bank geometry; with `--expert-placement hot`, the counts that rank each layer's experts.
 
@@ -316,15 +318,15 @@ Qwen3.8-Flash-Next: run without the n-gram table, a non-standard experimental mo
 
 #### `--kv-dtype`
 
-`--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|mxfp8` · **Default** `bf16`; `mxfp8` for Inkling 2
+`--kv-dtype bf16|fp16|int8|fp8|rk8v4|rk4v4|rk4v4-e8|rk2v4-e8|nvfp4|k8v4|bf16p|sk4v4|sk4v2|sk2v2|mxfp8` · **Default** `bf16`; `mxfp8` for Inkling 2
 
-KV-cache storage. `fp16` is [native FP16 for Flash-Next and Edge0](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv), with FP32 K/V production and one FP16 rounding; for Gemma 4, Flint and Inkling 2 it names the F16 cache that `bf16` selects; Qwen3.5-core models and DeepSeek-V4.1 refuse it. `rk8v4` is opt-in RotorQuant, `rk4v4` opt-in Lloyd-Max 4-bit keys, `rk4v4-e8` opt-in E8-lattice INT4 keys and `rk2v4-e8` opt-in E8 root-code keys; those nine are accepted on every build target; `bf16p` is opt-in BF16 packed losslessly into 23% fewer bytes, for Qwen3.5 and Qwen3.8-Flash-Next from sm_75, without `--tensor-attention positions` (see [Context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); for Qwen3.8-Flash-Next it is the storage of the sparse-attention layers' KV; for Gemma 4 the sliding-window blocks' K and V, with the full-attention blocks' one value plane in an unrotated coding (see [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#kv-cache-formats)); for Inkling 2 the eight full-attention visits' planes, `int8` (int8 G64 keys and values) or int8 G64 (`rk8v4`) or Lloyd-Max 4-bit (`rk4v4`) keys over packed int4 values, all unrotated, with the sliding visits' rings F16; `mxfp8`, E4M3 values over a power-of-two scale per 32, stores those planes for Inkling 2 only, its default (see [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); for Flint the 14 full-attention blocks' planes, `int8` (int8 G64 keys and values), `rk8v4` (int8 G64 keys over packed int4 values) or `rk4v4` (Hadamard-rotated Lloyd-Max 4-bit keys over the same values), with the sliding blocks' rings F16 (see [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)); DeepSeek-V4.1 keeps the release's FP8/FP4 caches (`bf16` only).
+KV-cache storage. `fp16` is [native FP16 for Flash-Next and Edge0](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#native-fp16-kv), with FP32 K/V production and one FP16 rounding; for Gemma 4, Flint and Inkling 2 it names the F16 cache that `bf16` selects; Qwen3.5-core models and DeepSeek-V4.1 refuse it. `rk8v4` is opt-in RotorQuant, `rk4v4` opt-in Lloyd-Max 4-bit keys, `rk4v4-e8` opt-in E8-lattice INT4 keys and `rk2v4-e8` opt-in E8 root-code keys; those nine are accepted on every build target; `bf16p` is opt-in BF16 packed losslessly into 23% fewer bytes, for Qwen3.5 and Qwen3.8-Flash-Next from sm_75, without `--tensor-attention positions` (see [Context and memory](https://iamwavecut.github.io/ninfer-all/docs/memory.html#context-and-memory)); for Qwen3.8-Flash-Next it is the storage of the sparse-attention layers' KV; for Gemma 4 the sliding-window blocks' K and V, with the full-attention blocks' one value plane in an unrotated coding (see [Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#kv-cache-formats)); for Inkling 2 the eight full-attention visits' planes, `int8` (int8 G64 keys and values) or int8 G64 (`rk8v4`) or Lloyd-Max 4-bit (`rk4v4`) keys over packed int4 values, all unrotated, with the sliding visits' rings F16; `mxfp8`, E4M3 values over a power-of-two scale per 32, stores those planes for Inkling 2 only, its default (see [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#kv-cache)); for Flint the 14 full-attention blocks' planes, `int8` (int8 G64 keys and values), `rk8v4` (int8 G64 keys over packed int4 values) or `rk4v4` (Hadamard-rotated Lloyd-Max 4-bit keys over the same values), with the sliding blocks' rings F16 (see [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#kv-cache)); DeepSeek-V4.1 keeps the release's FP8/FP4 caches (`bf16` only). `sk4v4`, `sk4v2` and `sk2v2` are opt-in [sealed pages](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv): four or two bits a key and a value, trellis-coded a 64-token page at a time, for every family but Gemma 4, DeepSeek-V4.1 and Hy4-Flash, on every build target.
 
 #### `--kv-resident`
 
 `--kv-resident N|all|auto` · **Default** `auto`: all with tensor parallelism, otherwise 32,768 with host or disk experts; with device experts all, or on one GPU, where every position's KV would leave less than 320 MiB beside the sequences' snapshots once the rest is allocated, as many as leave that room beside a layer's staging copy and the prompt span, at least 32,768 (16,384 for a drafter when the indexer needs over half the free memory or the streamed prompt budget exceeds it)
 
-Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence keeps in device memory; past them the layers' KV streams from pinned host memory (see [streamed KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#streamed-sparse-attention-kv)). With tensor parallelism, explicit streaming supports [Qwen4-35B-A3B on two GPUs](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#streamed-kv-with-tensor-parallelism) with INT8 KV, one sequence, device experts and ordinary decode or MTP.
+Qwen4 and Flash-Next: positions of each sparse-attention layer's KV a sequence keeps in device memory; past them the layers' KV streams from pinned host memory (see [streamed KV](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#streamed-sparse-attention-kv)). With tensor parallelism, explicit streaming supports [Qwen4-35B-A3B on two GPUs](https://iamwavecut.github.io/ninfer-all/docs/qwen4-execution.html#streamed-kv-with-tensor-parallelism) with INT8 KV, one sequence, device experts and ordinary decode or MTP. A [sealed](https://iamwavecut.github.io/ninfer-all/docs/memory.html#sealed-kv) KV stays on the device whole: `auto` keeps every position there and a number is refused.
 
 ### Loop adapters
 
@@ -512,13 +514,7 @@ Return full prefill tiles to their A16 routes, which is how the integer routes a
 
 **Default** off
 
-Allow stored A8 permissions for registered Qwen3.5-family FP8 projections and Qwen4-35B-A3B's routed FP8 experts on Ada. Requires `NINFER_SM89_FP8=ON` and an sm_89 or Blackwell GPU on each rank. Other shapes use A16 on Ada. See [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html) and [quality](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#ada-fp8-activations-sm_89).
-
-#### `--ada-fp8-fallback`
-
-`--ada-fp8-fallback a16|int8` · **Default** `a16`
-
-What Qwen4-35B-A3B's routed FP8 experts run where their A8 route is not live: no `--ada-fp8`, or a card without the route. `a16` widens the stored codes exactly and applies the row scale in FP32. `int8` requantizes each expert to groups of 32 and changes the output.
+Enable FP8 activations on Ada for eligible Qwen3.5 and Qwen4Exp projections and Qwen4-35B-A3B experts. The build must include `89`, as both native release variants do. Qwen3.5 requires Ada or Blackwell on every rank. Qwen4Exp uses A16 on older ranks. Blackwell keeps its native routes with either setting. See [measurements](https://iamwavecut.github.io/ninfer-all/docs/performance/rtx-4090-fp8-a8-2026-11.html) and [quality](https://iamwavecut.github.io/ninfer-all/docs/maintainer/quality-trade-experiments.html#ada-fp8-activations-sm_89).
 
 #### `--fp8-fuse-rmsnorm`
 
@@ -568,7 +564,7 @@ Opt-in native adaptive video geometry for Qwen4/Flash-Next; bounded by the Visio
 
 #### `--no-cuda-graph`
 
-**Default** graphs on, except host or disk experts under WDDM
+**Default** graphs on, including Flash-Next host and disk experts under WDDM. See `--cuda-graph` for exceptions.
 
 Disable CUDA Graph decode; Gemma 4, Flint, DeepSeek-V4.1 and Inkling 2 then keep 256 MiB free for kernel loading instead of their 320 MiB graph reserve.
 

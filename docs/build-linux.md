@@ -339,7 +339,8 @@ tensor cores or >48 KiB shared memory:
   `rk4v4-e8`, `rk2v4-e8`, `fp8`, `nvfp4`, `k8v4`; `bf16p` is rejected) run on <=48 KiB FP32 SIMT
   prompt (26.1 KiB SMEM) and split-KV small-T (17.4–26.4 KiB SMEM) kernels under
   `src/ops/softmax_attention/dense/causal_cache/sm60/`, including `Partial=true` for
-  `--tensor-attention positions`.
+  `--tensor-attention positions`. The sealed formats (`sk4v4`, `sk4v2`, `sk2v2`) run the kernels of
+  every other target.
 - **Multi-GPU & heterogeneous rigs**: homogeneous multi-Pascal setups (`--devices`,
   `--tensor-parallel`, `--tensor-attention positions`) and heterogeneous Pascal +
   Volta/Turing/Ampere/Ada rigs share the `cuda12.9` multiarch build (`60;61;70;75;80;86;89`).
@@ -374,11 +375,10 @@ CMake configure command as `-DNAME=VALUE`.
 | `NINFER_MEDIA_NATIVE_PNG=ON` | decodes PNG images natively instead of through FFmpeg, as Windows builds do by default, so that decoder can be tested on Linux |
 | `NINFER_DIRECTSTORAGE=ON` | Windows: fetches the DirectStorage 1.3 runtime and offers `--disk-kv-directstorage` for disk-tier restores |
 
-`NINFER_SM89_FP8` follows the off-by-default rule: on a build carrying `89` it compiles the
-plain-E4M3 A8 prefill units, and a standard build is the dequantizing A16-only behavior (`OFF`,
-the default for Ada). Running the sm_89 A8 route takes the option plus
-the runtime flag `--ada-fp8` ([serving](https://iamwavecut.github.io/ninfer-all/docs/serving.html)): a load with the flag set refuses a build
-without the unit, or a pipeline rank that is neither Blackwell nor sm_89.
+Build with `89` for the Ada FP8 A8 kernels. Both CUDA variants of the Linux and Windows
+releases include them. An `86`-only build can run on Ada with A16 activations.
+Use [`--ada-fp8`](https://iamwavecut.github.io/ninfer-all/docs/options.html#--ada-fp8)
+to enable FP8 activations on Ada at run time.
 
 The Windows option compiles against Windows headers but has not been run on this line.
 At run time, `NINFER_CUDA_SYNC=spin|blocking|yield|auto` selects the CUDA synchronization schedule

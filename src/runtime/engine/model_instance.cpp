@@ -659,8 +659,8 @@ void install_device_route_profile_on(const EngineOptions& options, int device) {
     const std::filesystem::path path = options.device_profile_path.empty()
                                            ? default_device_profile_path()
                                            : options.device_profile_path;
-    const std::string& route_catalog =
-        calibration::calibration_route_catalog_digest(ops::device_tier(device));
+    const std::string& route_catalog = calibration::calibration_route_catalog_digest(
+        ops::device_tier(device), props.major * 10 + props.minor);
     std::optional<ops::DeviceRouteProfile> profile;
     if (!calibrate) {
         try {
@@ -1280,12 +1280,9 @@ ConstructedModel construct_model(const EngineOptions& requested, DeviceContext& 
         // The routing profile given, else the one recorded on this family's release.
         models::qwen3_5::execution::NativeExpertProfile profile;
         const auto widths = models::qwen3_5::execution::NativeExpertRuntime::widths(*instance->model);
-        if (!options.hybrid_experts.routing_profile.empty()) {
-            profile.counts = models::read_expert_profile(options.hybrid_experts.routing_profile,
-                                                         instance->model->info().artifact_id, widths);
-        } else {
-            profile.counts = models::builtin_expert_profile("qwen3.5-moe", widths);
-        }
+        profile.counts = models::expert_profile(options.hybrid_experts.routing_profile,
+                                                instance->model->info().artifact_id, "qwen3.5-moe",
+                                                widths, instance->model->info().expert_counts);
         profile.record   = options.hybrid_experts.record_profile;
         profile.artifact = instance->model->info().artifact_id;
         experts          = std::make_unique<models::qwen3_5::execution::NativeExpertRuntime>(

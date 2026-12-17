@@ -117,6 +117,9 @@ libraries (`ninfer_ops_sm60`, `ninfer_causal_cache_sm60`, `ninfer_small_t_i8_sm6
 - Causal-cache prompt and split-KV small-T attention (`ops/softmax_attention/dense/causal_cache/sm60/`)
   across all 9 supported KV formats (`bf16`, `int8`, `rk8v4`, `rk4v4`, `rk4v4-e8`, `rk2v4-e8`,
   `fp8`, `nvfp4`, `k8v4`; rejects `bf16p`), including `Partial=true` for `--tensor-attention positions`.
+  The sealed formats' kernels
+  ([Sealed KV cache](https://iamwavecut.github.io/ninfer-all/docs/maintainer/sealed-kv.html)) are one
+  source for every target.
 - GGUF FlashAttention (`ops/linear/gguf/ggml_fattn_pascal.cuh`) across all KV formats and head widths
   (`64..512`), while `sm_61` GGUF dense/MoE products stay on NInfer's `dp4a` MMQ/MMVQ routes.
 - Out-of-place `<=16 MiB` chunked scratch fallback in `src/artifact/permute_row_split.cu` when a
@@ -134,19 +137,16 @@ catalog holds the GDN prefill switches alone.
 
 ### Ada FP8 (`89`)
 
-Early Ada (`sm_89`) is the only Ampere-tier architecture with FP8 tensor cores. A build carrying
-`89` can carry the FP8 A8 units (`NINFER_SM89_FP8`, off by default; a standard build is the
-A16-only dequantizing behavior): with the option on, the A8 MMA runs as the plain
-`mma.sync...m16n8k32` E4M3 form in the `sm_89` image
-(`ops/common/mma.cuh`, gated by `__CUDA_ARCH__`), and the A8 quantizer and the legacy A8 GEMM
-launch with it; the rest of the Ampere tier (sm_80/86) leaves the units out, and the A8
-launchers refuse the call on a card without FP8 tensor cores (`ops/common/blackwell_routes.h`).
-At run time the sm_89 A8 routes also take `--ada-fp8`: the load applies a per-rank policy
-(`apply_rank_policies` in the Qwen3.5 family), and a
-non-Blackwell rank keeps a stored A8 permission only where the build carries the unit and the
-rank is an sm_89 card (cc 89); a load with `--ada-fp8` set refuses a build without the unit, or
-a pipeline rank that is neither Blackwell nor sm_89. A card running an
-`80`/`86` image in the same build keeps nothing. The unified shapes' A8 TMA schedules
+Both release matrices include `89`. CMake uses the requested architectures to enable
+the plain E4M3 `m16n8k32` instruction on Ada. The FP8 A8 projection kernels compile for
+`89` and, when present, `120a`. The native expert kernels also serve older GPUs with
+A16 activations, so they keep the full set of images, including a separate `89` image
+when the build shares common code with `86`.
+
+On Ada, the loader keeps stored A8 permissions only with `--ada-fp8`. The flag requires
+a build that lists `89`. Qwen3.5 rejects a rank that runs neither Ada nor Blackwell.
+Qwen4Exp uses A16 on that rank. Blackwell keeps its native routes with either setting.
+The unified shapes' A8 TMA schedules
 stay `120a`-only (`cp.async.bulk.tensor`, block-scaled MMA); a card without the `120a` image
 routes FP8 A8 through the legacy table's plain schedules at every width for the registered
 shapes (`ops/linear/common/route_table.h`). NVFP4 has no `sm_89` path and stays `120a`-only. The
@@ -156,9 +156,8 @@ unified TMA route alone, so Ada uses A16 for those shapes.
 ### Blackwell tier (`120a`)
 
 A card that runs the `120a` code also takes the FP8 A8 and NVFP4 W4A4 routes and the fast NVFP4
-prompt kernel (`NINFER_SM120_FP8`, `NINFER_SM120_NVFP4`: the build carries them). A stored A8 or
-A4 permission is kept only for a weight on such a rank (`apply_rank_policies`); elsewhere the
-weight runs its A16 route. The FP8 A8 MMA here is the block-scaled `kind::f8f6f4` form, against
+prompt kernel (`NINFER_SM120_FP8`, `NINFER_SM120_NVFP4`: the build carries them). Only Blackwell ranks keep A4 permissions. They also keep stored A8 permissions
+regardless of `--ada-fp8`. The FP8 A8 MMA here is the block-scaled `kind::f8f6f4` form, against
 the plain E4M3 `m16n8k32` form the `sm_89` image runs ([Ada FP8](#ada-fp8-89)). The
 warp-specialized TMA kernels are compiled for `120a` alone (`ninfer_nvfp4_non_rdc`); the other
 Blackwell-only instructions compile as traps in the other images of the build
@@ -180,8 +179,8 @@ Most objects carry machine code for each listed architecture. A card of `sm_89`
 runs `sm_86` code, and the compiler emits the same instructions for both except where a kernel
 converts FP8 values: one instruction on `sm_89`, a software routine on `sm_86` that makes an FP8
 kernel up to eight times as long. A build that lists both 86 and 89 therefore compiles `sm_89` code
-only for the units that convert FP8 values: FP8 weights, NVFP4 scales, and the KV formats with FP8
-or NVFP4 planes (`ninfer_cuda_fp8_units` in `cmake/NinferTargets.cmake`, called by the targets'
+for FP8 tensor-core instructions and units that convert FP8 values, including FP8 weights, NVFP4
+scales and the KV formats with FP8 or NVFP4 planes (`ninfer_cuda_fp8_units` in `cmake/NinferTargets.cmake`, called by the targets'
 CMake files). `src/ops/common/fp8_device.cuh`, through which device code takes the vendor's FP8
 conversions, stops the compilation of any other unit of such a build. In release 2026-12-06.7,
 96 % of the kernels had identical `sm_86` and `sm_89` code, and an RTX 4090 that ran the `sm_86`

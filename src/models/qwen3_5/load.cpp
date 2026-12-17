@@ -8,6 +8,7 @@
 #include "core/mapped_host_copy.h"
 #include "core/paged_kv_view.h"
 #include "core/paged_kv_storage.h"
+#include "core/sealed_kv.h"
 #include "core/stage_plan.h"
 #include "core/tensor_split.h"
 #include "models/qwen3_5/load/bindings.h"
@@ -224,6 +225,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options,
     out->info.metadata_json   = reader.directory().metadata.dump();
     out->info.provenance_json = reader.directory().provenance.dump();
     out->info.artifact_id     = reader.artifact_id();
+    out->info.expert_counts   = reader.directory().expert_counts;
     return LoadPlan(std::move(out));
 }
 
@@ -328,9 +330,19 @@ std::uint64_t head_stage_bytes(const artifact::Reader& reader, loading::Bindings
 std::uint64_t mtp_kv_bytes_per_token(const Config& config, KvCacheStorage kv_storage) {
     if (!config.mtp || !config.text.attention) { return 0; }
     const auto& attention = *config.text.attention;
-    const PagedKVStorageLayout storage =
-        paged_kv_storage_layout(kv_storage, static_cast<std::int32_t>(attention.head_dim));
+    const PagedKVStorageLayout storage = paged_kv_storage_layout(
+        unsealed_kv_storage(kv_storage), static_cast<std::int32_t>(attention.head_dim));
     return std::uint64_t(attention.num_key_value_heads) * storage.physical_bytes_per_token_head();
+}
+
+// The edge rows of `kv_heads` heads of one attention layer in every state slot (a sealed cache).
+std::uint64_t sealed_edge_bytes(const TextConfig& text, const StageSizing& sizing,
+                                std::uint64_t kv_heads) {
+    if (!kv_storage_sealed(sizing.kv_storage) || !text.attention) { return 0; }
+    return 2ULL * sizing.state_slots *
+           static_cast<std::uint64_t>(
+               sealed_kv_edge_role_bytes(static_cast<std::int32_t>(text.attention->head_dim),
+                                         static_cast<std::int32_t>(kv_heads)));
 }
 
 } // namespace
@@ -375,6 +387,7 @@ std::vector<std::uint32_t> default_stage_layers(const artifact::Reader& reader,
             cost.kv_bytes_per_page_group = static_cast<std::uint64_t>(kPagedKVPageSize) *
                                            text.attention->num_key_value_heads *
                                            storage.physical_bytes_per_token_head();
+            cost.state_bytes = sealed_edge_bytes(text, sizing, text.attention->num_key_value_heads);
         } else if (text.gdn) {
             // The convolution window and the recurrent matrix of every state slot.
             const auto& gdn = *text.gdn;
@@ -466,8 +479,9 @@ std::uint64_t attention_kv_bytes(const TextConfig& text, const StageSizing& sizi
     if (!text.attention) { return 0; }
     const PagedKVStorageLayout storage = paged_kv_storage_layout(
         sizing.kv_storage, static_cast<std::int32_t>(text.attention->head_dim));
-    return sizing.kv_tokens * text.full_attention_layers * kv_heads *
-           storage.physical_bytes_per_token_head();
+    return text.full_attention_layers *
+           (sizing.kv_tokens * kv_heads * storage.physical_bytes_per_token_head() +
+            sealed_edge_bytes(text, sizing, kv_heads));
 }
 
 SplitSizes split_sizes(const artifact::Reader& reader, LoadOptions options,
@@ -861,8 +875,8 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         data->options.expert_residency, std::holds_alternative<MoeConfig>(data->config.text.ffn));
     if (data->options.expert_residency == ExpertResidency::Host) {
         const auto pieces = loading::host_expert_pieces(reader, data->pending, data->weights);
-        order_pinned_experts(data->materialization, device, data->info.artifact_id,
-                             "qwen3.5-moe", pieces, data->options.expert_pinning);
+        order_pinned_experts(data->materialization, device, reader, "qwen3.5-moe", pieces,
+                             data->options.expert_pinning);
     }
     auto backing = artifact::materialize(reader,
                                          std::move(data->materialization), device, observer,
@@ -875,8 +889,7 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
         // One line per load: the activation policy the stored weights actually run with, after
         // the build's unit check and the rank-level --ada-fp8 decision. "demoted to A16 0" on an
         // 89 build is the FP8 A8 route live; without --ada-fp8 (or in a build without the unit)
-        // every stored A8 permission reads as demoted (the NINFER_SM89_FP8=OFF rollback reads
-        // that way).
+        // an Ada rank demotes each stored A8 permission to A16.
         runtime::publish_diagnostic(
             *diagnostics, DiagnosticLevel::Info,
             "activation policy: FP8-E4M3 A8 kept %zu use(s), demoted to A16 %zu; "
