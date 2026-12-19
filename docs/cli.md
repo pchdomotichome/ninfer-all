@@ -1,7 +1,8 @@
 # NInfer CLI
 
-Run `ninfer` for one request against a v3 `.ninfer` file. Use [the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html) for repeated requests.
+Run `ninfer` for one request against a v3 or v4 `.ninfer` file. Use [the server](https://iamwavecut.github.io/ninfer-all/docs/serving.html) for repeated requests.
 [Install the program](https://iamwavecut.github.io/ninfer-all/docs/) and [download the weights](https://iamwavecut.github.io/ninfer-all/docs/models.html#upstream-weights) first.
+For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use the MXFP4 v4 file on one GPU with optional host or disk experts.
 The commands use a local build and Qwen3.8-27B `groupwise-int` with INT8 KV storage.
 
 | Reference | Use this page to |
@@ -114,7 +115,7 @@ GPU residency is frozen when the Engine starts
 
 - no `--spec` omits MTP/DFlash/DFlash2 weights and state and the optimized proposal head, except
   where the Engine chooses a drafter (Qwen3.8-Flash-Next and Gemma 4 with host experts,
-  Qwen4-35B-A3B also with device experts; see `--spec` below);
+  Qwen4-35B-A3B also with device experts, Mistral 5 Nano with device experts; see `--spec` below);
 - `--spec mtp`, `--spec dflash` (35B-A3B), and `--spec dflash2` (Qwen3.8-27B, Qwen3.6-35B-A3B,
   Qwen3.8-Flash-Next, Qwen4-35B-A3B) load only the selected speculative backend;
 - `--spec dspine --draft-model PATH` loads that drafter artifact on the device of the model's head

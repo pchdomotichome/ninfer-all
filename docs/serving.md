@@ -2,6 +2,7 @@
 
 Start `ninfer-serve` with a [launch recipe](https://iamwavecut.github.io/ninfer-all/docs/recipes.html) for your model.
 The default address is `http://127.0.0.1:8080`. [Check readiness](https://iamwavecut.github.io/ninfer-all/docs/server-endpoints.html#startup-readiness) before sending a request.
+For [Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html), use `configs/nemochonk-nano-host.ini`. Enable `--vision` for image input. Requests can select low, high or max reasoning effort. Tool calls and video are unavailable.
 For [Dexter-1](https://iamwavecut.github.io/ninfer-all/docs/dexter.html#endpoints), use its WebSocket or step endpoint.
 
 ```bash
@@ -102,6 +103,9 @@ Qwen3.8-27B can be combined with `--vision`; each accelerates generated-text dec
 and prefill remain outside speculative acceleration. A later request cannot enable a capability
 omitted at startup. The artifact need only contain the Text backbone and the optional components
 selected for this process.
+
+On Qwen4 and Flash-Next, [`--qsa-indexer-dtype`](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys)
+sets the storage format of the sparse-attention index independently of the KV cache.
 
 ## Stop the server
 

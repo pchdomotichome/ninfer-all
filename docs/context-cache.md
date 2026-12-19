@@ -27,7 +27,7 @@ each [DSpine](https://iamwavecut.github.io/ninfer-all/docs/maintainer/dspine.htm
 stride and YaRN setting its own files, so one model or profile never restores another's KV. `--disk-kv-gib` (default 64) is the total budget, split
 65/25/10 across Main KV, Backend KV and StateImages (85/15 without a backend); the least recently
 used page goes first. The files are sparse until written, and a torn page fails its CRC and reads as
-a miss. Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next keep a disk tier
+a miss. Gemma 4, Flint, Mistral 5 Nano, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next keep a disk tier
 of their own ([below](#context-cache-of-the-other-families)).
 
 With `--disk-kv-restore`, a request with no resident prefix looks for the longest frontier `E` on
@@ -49,13 +49,14 @@ against Windows headers but has not been run.
 
 ## Context cache of the other families
 
-Gemma 4, Flint, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next (with
+Gemma 4, Flint, Mistral 5 Nano, DeepSeek-V4.1, Hy4-Flash, Inkling 2 and Qwen3.8-Flash-Next (with
 [dense Qwen4](https://iamwavecut.github.io/ninfer-all/docs/qwen4-dense.html)) keep a context cache of their own: images of a sequence's whole state
 in pinned host memory, within
 `--host-kv-mib` (or `--host-cache-mib`, 8 GiB by default). A sequence's state goes to an image
 before another request takes the sequence, and so does the state where the frontend marks a prefix
 that requests share, when copying it back costs less than computing it again; each family's guide
 says what an image holds ([Gemma 4](https://iamwavecut.github.io/ninfer-all/docs/gemma4.html#prefix-reuse), [Flint](https://iamwavecut.github.io/ninfer-all/docs/flint.html#prefix-reuse),
+[Mistral 5 Nano](https://iamwavecut.github.io/ninfer-all/docs/mistral5.html#prefix-reuse),
 [DeepSeek-V4.1](https://iamwavecut.github.io/ninfer-all/docs/deepseek-v41.html#prefix-reuse), [Inkling 2](https://iamwavecut.github.io/ninfer-all/docs/inkling2.html#prefix-reuse),
 [Qwen3.8-Flash-Next](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#sequences-kv-and-the-context-cache)). A prompt on any
 sequence resumes from the longest image it starts with. If another request stores a longer match
@@ -161,7 +162,7 @@ different GPU kernels, model builds or speculative decoders numerically identica
 With `--host-cache-sharing` (the default), concurrent Qwen4 and Flash-Next text requests can
 share a prefix even inside an unmarked message. The first request saves the state at the fork.
 While those pages are live, other sequences that restore the image refer to the same complete
-64-token KV pages, their scales and the target indexer's 16 pooled FP32 keys per page. This
+64-token KV pages, their scales and the target indexer's 16 [pooled keys](https://iamwavecut.github.io/ninfer-all/docs/flash-memory.html#pooled-index-keys) per page. This
 works with resident and streamed KV. A rewind into a shared page copies the page and its pooled
 keys before the sequence writes to it. The incomplete index block, the MTP index, any page that
 MTP can still update, recurrent state and streamed device replicas stay private.

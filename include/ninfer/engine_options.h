@@ -127,10 +127,13 @@ struct SpeculativeOptions {
     // device experts at max_concurrency 1 on one device; Inkling 2 at
     // max_concurrency 1, also over tensor parallelism, with its DSpark drafter,
     // kAutomaticDSparkTokens a round adapting (Adaptive) and ending at the first draft at or below
-    // kAutomaticDSparkMinP; others run without drafts. options() report the backend.
+    // kAutomaticDSparkMinP; Mistral 5 Nano at max_concurrency 1 with device experts with its MTP
+    // block, kAutomaticNanoDraftTokens a round; others run without drafts. options() report the
+    // backend.
     bool automatic = false;
     static constexpr std::uint32_t kAutomaticDraftTokens       = 3;
     static constexpr std::uint32_t kAutomaticLongDraftTokens   = 6;
+    static constexpr std::uint32_t kAutomaticNanoDraftTokens   = 2;
     static constexpr float kAutomaticDraftMinP                 = 0.5F;
     static constexpr float kAutomaticLongDraftMinP             = 0.9F;
     static constexpr std::uint32_t kAutomaticDFlash2Tokens     = 4;
@@ -556,6 +559,45 @@ struct NgramTableOptions {
     bool disabled = false;
 };
 
+// The format of Qwen3.8-Flash-Next's indexer pooled keys (--qsa-indexer-dtype): FP32 (512 bytes
+// a block), BF16 (256), INT8 with an FP32 scale a key (132) or E4M3 without a scale (128).
+enum class QsaIndexerDtype : std::uint8_t {
+    Fp32,
+    Bf16,
+    Int8,
+    Fp8E4m3,
+};
+
+// --qsa-indexer-dtype's names: fp32, bf16, int8, fp8_e4m3.
+inline std::optional<QsaIndexerDtype> parse_qsa_indexer_dtype(const std::string& name) {
+    if (name == "fp32") { return QsaIndexerDtype::Fp32; }
+    if (name == "bf16") { return QsaIndexerDtype::Bf16; }
+    if (name == "int8") { return QsaIndexerDtype::Int8; }
+    if (name == "fp8_e4m3") { return QsaIndexerDtype::Fp8E4m3; }
+    return std::nullopt;
+}
+
+inline const char* qsa_indexer_dtype_name(QsaIndexerDtype dtype) {
+    switch (dtype) {
+    case QsaIndexerDtype::Bf16: return "bf16";
+    case QsaIndexerDtype::Int8: return "int8";
+    case QsaIndexerDtype::Fp8E4m3: return "fp8_e4m3";
+    case QsaIndexerDtype::Fp32: break;
+    }
+    return "fp32";
+}
+
+// The bytes of one block's pooled key of `head_dim` values.
+inline std::size_t qsa_indexer_row_bytes(QsaIndexerDtype dtype, std::size_t head_dim) {
+    switch (dtype) {
+    case QsaIndexerDtype::Bf16: return head_dim * 2;
+    case QsaIndexerDtype::Int8: return head_dim + 4;
+    case QsaIndexerDtype::Fp8E4m3: return head_dim;
+    case QsaIndexerDtype::Fp32: break;
+    }
+    return head_dim * 4;
+}
+
 struct EngineOptions {
     std::filesystem::path artifact_path;
     std::filesystem::path chat_template_path;
@@ -617,6 +659,10 @@ struct EngineOptions {
     NgramTableOptions ngram_table;
     // Inkling 2 full-attention KV pool. Zero retains the per-sequence layout.
     std::uint32_t kv_page_budget_mib = 0;
+    // Qwen3.8-Flash-Next only: the indexer's pooled keys' format. BF16 halves their device memory,
+    // INT8 and E4M3 take about a quarter (704 MiB at 524,288 positions for A3B become 352, 182 or
+    // 176 MiB); the block selection follows the stored keys.
+    QsaIndexerDtype qsa_indexer_dtype = QsaIndexerDtype::Fp32;
     // Qwen3.8-Flash-Next only: positions of each sparse-attention layer's KV a sequence keeps in
     // device memory. A longer context streams those layers: their KV lives in pinned host memory
     // and the device keeps the blocks the indexer selected most recently, which leaves the rest
@@ -757,8 +803,8 @@ struct EngineOptions {
     // Q6G64 token embedding: the narrower-model option where Q4 costs measurable perplexity
     // (the 35B-A3B's 2048-wide table). Mutually exclusive with embedding_q4.
     bool embedding_q6                      = false;
-    // Qwen3.5 family: keep the token embedding in mapped host RAM (`--embedding-residency
-    // host`). Output is unchanged (the same gather reads the same stored bytes); excludes
+    // Qwen3.5, Flash-Next's family and Mistral 5 Nano: keep the token embedding in mapped host RAM
+    // (`--embedding-residency host`). Output is unchanged (the same gather reads the same stored bytes); excludes
     // embedding_q4/q6, which only shrink the device copy. Auto resolves at startup, and
     // options() reports the result; the other families resolve it to Device.
     EmbeddingResidency embedding_residency = EmbeddingResidency::Auto;

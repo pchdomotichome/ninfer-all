@@ -1,0 +1,72 @@
+#pragma once
+
+#include "core/weight.h"
+#include "models/mistral5/weights.h"
+#include "models/expert_banks.h"
+#include "models/qwen3_5/model.h"
+#include "models/qwen3_5/frontend/resources.h"
+#include "ninfer/model_enums.h"
+
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace ninfer::models::mistral5 {
+
+struct Model {
+    artifact::MaterializedArtifact backing;
+    qwen3_5::FrontendResources frontend;
+    qwen3_5::InstanceInfo identity;
+    ExpertResidency placement{};
+    std::vector<std::filesystem::path> files;
+    Weight embedding{}, readout{}, norm{};
+    Matrix head{};
+    bool coded = false; // some matrix is (Matrix::coded)
+    // Values of the largest coded matrix but the head, which a wide call decodes whole.
+    std::int64_t coded_values = 0;
+
+    struct Vision {
+        struct Block {
+            Matrix q{}, k{}, v{}, out{}, gate{}, up{}, down{};
+            Weight attention_norm{}, ffn_norm{};
+        };
+
+        Matrix patch{}, merge{}, input{}, output{};
+        Weight pre{}, norm{};
+        Block blocks[30]{};
+    };
+
+    std::optional<Vision> vision;
+
+    struct Drafter {
+        Layer layer;
+        Weight norm_e{}, norm_h{}, norm{};
+        Matrix linear{};
+        // The artifact's draft head (proposal/head, every vocabulary row); without it the drafts
+        // take the target's head.
+        std::optional<ninfer::Weight> head;
+    };
+
+    std::optional<Drafter> mtp;
+    std::vector<Layer> layers;
+    std::vector<ExpertBanks> banks;
+    int recurrent = 0, attention = 0, routed = 0;
+
+    const auto& resources() const { return frontend; }
+
+    const auto& info() const { return identity; }
+
+    const auto& storage_stats() const { return backing.stats(); }
+
+    ExpertResidency expert_residency() const { return placement; }
+};
+
+bool is_mistral5(const artifact::Reader& reader);
+std::unique_ptr<Model> load(const artifact::Reader& reader, const std::filesystem::path& path,
+                            ExpertResidency placement, std::optional<std::uint64_t> host_bytes,
+                            bool mtp, bool draft_head, bool vision, bool host_embedding,
+                            DeviceContext& device, const StartupObserver* observer);
+
+} // namespace ninfer::models::mistral5
